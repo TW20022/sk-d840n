@@ -1,0 +1,331 @@
+diff --git a/configs/zte_zx279133_sr1010_initramfs.config b/configs/zte_zx279133_sr1010_initramfs.config
+index e6734d1..c9f6697 100644
+--- a/configs/zte_zx279133_sr1010_initramfs.config
++++ b/configs/zte_zx279133_sr1010_initramfs.config
+@@ -25,3 +25,12 @@ CONFIG_PACKAGE_luci-mod-admin-full=y
+ CONFIG_PACKAGE_luci-theme-bootstrap=y
+ CONFIG_PACKAGE_uhttpd=y
+ CONFIG_PACKAGE_uhttpd-mod-ubus=y
++CONFIG_PACKAGE_kmod-rtl8xxxu=y
++CONFIG_PACKAGE_rtl8188eu-firmware=y
++CONFIG_PACKAGE_wpad-basic-mbedtls=y
++CONFIG_PACKAGE_wireless-regdb=y
++CONFIG_PACKAGE_iw=y
++CONFIG_PACKAGE_libstdcpp=y
++CONFIG_PACKAGE_libatomic=y
++CONFIG_PACKAGE_librt=y
++CONFIG_PACKAGE_luci-app-package-manager=y
+diff --git a/include/image.mk b/include/image.mk
+index 7888dfb..ff4b5d6 100644
+--- a/include/image.mk
++++ b/include/image.mk
+@@ -196,7 +196,6 @@ DTC_WARN_FLAGS := \
+   -Wno-unit_address_vs_reg \
+   -Wno-avoid_unnecessary_addr_size \
+   -Wno-alias_paths \
+-  -Wno-graph_child_address \
+   -Wno-simple_bus_reg
+ 
+ DTC_FLAGS += $(DTC_WARN_FLAGS)
+diff --git a/package/kernel/linux/modules/crypto.mk b/package/kernel/linux/modules/crypto.mk
+index ff0b7fb..b8067a5 100644
+--- a/package/kernel/linux/modules/crypto.mk
++++ b/package/kernel/linux/modules/crypto.mk
+@@ -7,7 +7,7 @@
+ 
+ # Kernel 6.18 moved generic crypto and CRC code to lib/ and folded the arm64
+ # NEON code into the libraries: some module files have new names or are gone.
+-K618:=$(filter 6.18.%,$(LINUX_VERSION))
++K618:=$(call kernel_patchver_ge,6.18)
+ 
+ CRYPTO_MENU:=Cryptographic API modules
+ 
+@@ -327,11 +327,9 @@ $(eval $(call KernelPackage,crypto-gf128))
+ define KernelPackage/crypto-ghash
+   TITLE:=GHASH digest CryptoAPI module
+   DEPENDS:=+kmod-crypto-gf128 +kmod-crypto-hash
+-  KCONFIG:= \
+-	CONFIG_CRYPTO_GHASH \
+-	CONFIG_CRYPTO_GHASH_ARM_CE
+-  FILES:=$(LINUX_DIR)/crypto/ghash-generic.ko
+-  AUTOLOAD:=$(call AutoLoad,09,ghash-generic)
++  KCONFIG:=CONFIG_CRYPTO_LIB_GF128HASH@ge7.3 CONFIG_CRYPTO_GHASH@lt7.3 CONFIG_CRYPTO_GHASH_ARM_CE@lt7.3
++  FILES:=$(if $(call kernel_patchver_ge,7.3),$(LINUX_DIR)/lib/crypto/libgf128hash.ko,$(LINUX_DIR)/crypto/ghash-generic.ko)
++  AUTOLOAD:=$(call AutoLoad,09,$(if $(call kernel_patchver_ge,7.3),libgf128hash,ghash-generic))
+   $(call AddDepends/crypto)
+ endef
+ 
+@@ -1035,8 +1033,8 @@ define KernelPackage/crypto-sha3
+   TITLE:=SHA3 digest CryptoAPI module
+   DEPENDS:=+kmod-crypto-hash
+   KCONFIG:= CONFIG_CRYPTO_SHA3
+-  FILES:=$(LINUX_DIR)/crypto/sha3_generic.ko
+-  AUTOLOAD:=$(call AutoLoad,09,sha3_generic)
++  FILES:=$(if $(call kernel_patchver_ge,7.3),$(LINUX_DIR)/crypto/sha3.ko $(LINUX_DIR)/lib/crypto/libsha3.ko,$(LINUX_DIR)/crypto/sha3_generic.ko)
++  AUTOLOAD:=$(call AutoLoad,09,$(if $(call kernel_patchver_ge,7.3),sha3,sha3_generic))
+   $(call AddDepends/crypto)
+ endef
+ 
+diff --git a/target/linux/zte/Makefile b/target/linux/zte/Makefile
+index 408aee0..4f6e473 100644
+--- a/target/linux/zte/Makefile
++++ b/target/linux/zte/Makefile
+@@ -5,8 +5,13 @@ include $(TOPDIR)/rules.mk
+ BOARD:=zte
+ BOARDNAME:=ZTE SoCs
+ SUBTARGETS:=zx279133
+-FEATURES:=dt gpio ramdisk cpiogz usb
+-KERNEL_PATCHVER:=6.18
++# `jffs2` is the reason this file is overlaid: FEATURES is what makes
++# CONFIG_TARGET_ROOTFS_JFFS2 exist at all, and cnjn's target only lists the RAM
++# path (ramdisk/cpiogz). Without it `CONFIG_TARGET_ROOTFS_JFFS2=y` in .config is
++# silently dropped by defconfig, no -rootfs.jffs2 is ever built, and the flash
++# job has nothing to write into the root partition.
++FEATURES:=dt gpio ramdisk cpiogz usb jffs2
++KERNEL_PATCHVER:=7.3
+ 
+ ifeq ($(DUMP),)
+   ifeq ($(strip $(CONFIG_EXTERNAL_KERNEL_TREE)),)
+diff --git a/target/linux/zte/image/Makefile b/target/linux/zte/image/Makefile
+index aa0fc09..ee171fc 100644
+--- a/target/linux/zte/image/Makefile
++++ b/target/linux/zte/image/Makefile
+@@ -6,33 +6,22 @@ include $(INCLUDE_DIR)/image.mk
+ KERNEL_LOADADDR := 0x80200000
+ KERNEL_ENTRY := 0x80200000
+ 
+-# Path to a vendor upgrade package (.bin) that supplies the SR1010 U-Boot and
+-# version header template. It is not redistributed in this tree; set it with
+-# CONFIG_SR1010_VENDOR_TEMPLATE (see scripts/configure-sr1010-flash.sh).
+-SR1010_TEMPLATE := $(call qstrip,$(CONFIG_SR1010_VENDOR_TEMPLATE))
++# The flash kernel must be compressed before sysupgrade-tar consumes it.
++# CI fixes this interpreter to the venv containing zopfli==0.4.3; local builds
++# may use python3 with the same module installed.
++SKD840N_HOST_PYTHON ?= python3
++export SKD840N_HOST_PYTHON
+ 
+-# Build a package in the vendor upgrade format from the kernel FIT and the
+-# squashfs root filesystem. No fwtool metadata is appended: the vendor
+-# flasher requires the file to end exactly where the version header says.
+-define Build/sr1010-firmware
+-	[ -f "$(SR1010_TEMPLATE)" ] || { \
+-		echo "CONFIG_SR1010_VENDOR_TEMPLATE must name a vendor upgrade package" >&2; \
+-		exit 1; }
+-	$(STAGING_DIR_HOST)/bin/python3 \
+-		$(TOPDIR)/target/linux/zte/mkfw/sr1010-mkfw.py \
+-		"$(SR1010_TEMPLATE)" "$(IMAGE_KERNEL)" "$(IMAGE_ROOTFS)" "$@" \
+-		--openssl "$(STAGING_DIR_HOST)/bin/openssl" \
+-		-v "$(VERSION_DIST) $(VERSION_NUMBER)" \
+-		-p "ZXSLC SR1010" $(1)
++define Build/skd840n-gzip
++	$(SKD840N_HOST_PYTHON) -u $(TOPDIR)/scripts/skd840n-mkgzip.py $@ $@.new 10
++	mv $@.new $@
+ endef
+ 
+ define Device/Default
+   PROFILES := Default
+   KERNEL_NAME := Image
+-  # The vendor bootloader copies the whole kernel region into an 8 MiB heap
+-  # before it decrypts it, so the FIT has to stay small: lzma, not gzip.
+-  KERNEL = kernel-bin | lzma | \
+-	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
++  KERNEL = kernel-bin | gzip | \
++	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+   KERNEL_INITRAMFS = kernel-bin | gzip | \
+ 	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+   KERNEL_SUFFIX := .itb
+@@ -46,24 +35,42 @@ define Device/zte_zxslc-sr1010
+   DEVICE_MODEL := ZXSLC SR1010
+   DEVICE_DTS := zx279133-sr1010
+   SUPPORTED_DEVICES := zte,zx279133-sr1010
+-  DEVICE_PACKAGES := zte-fwslot
+ endef
+ TARGET_DEVICES += zte_zxslc-sr1010
+ 
+-# Flashable variant: a vendor-format package that installs from the vendor web
+-# interface or from OpenWrt sysupgrade. Needs CONFIG_SR1010_VENDOR_TEMPLATE.
+-define Device/zte_zxslc-sr1010-flash
+-  $(Device/zte_zxslc-sr1010)
+-  DEVICE_VARIANT := Flash
+-  DEVICE_DTS := zx279133-sr1010-openwrt
+-  DEVICE_DTS_DIR := $(TOPDIR)/target/linux/zte/dts
+-  # sysupgrade.bin carries the patched U-Boot (checked on the board): the vendor
+-  # one cannot load a kernel FIT above about 8 MB. sysupgrade-stock-uboot.bin
+-  # keeps the vendor U-Boot byte for byte and only works while the FIT is small.
+-  IMAGES := sysupgrade.bin sysupgrade-stock-uboot.bin
+-  IMAGE/sysupgrade.bin := sr1010-firmware --patch-uboot
+-  IMAGE/sysupgrade-stock-uboot.bin := sr1010-firmware
++# Skyworth SK-D840N ONU. The flashable profile mirrors the community U-Boot
++# contract that is currently running on this unit:
++#   bootcmd = mtd read kernel 0x88000000; mtd read dtb 0x88800000;
++#             bootm 0x88000000 - 0x88800000
++# i.e. a legacy uImage in the "kernel" partition, the bare DTB in the "dtb"
++# partition and a jffs2 rootfs in "root" - so the box boots over SSH with no
++# serial console attached.
++define Device/skyworth_sk-d840n
++  DEVICE_VENDOR := Skyworth
++  DEVICE_MODEL := SK-D840N
++  DEVICE_DTS := zx279133-sk-d840n
++  # zte,133 is the compatible of the 4.19 community dtb that is in the flash right
++  # now, so keeping it here means a sysupgrade issued from that system is not
++  # refused for a board-name mismatch.
++  SUPPORTED_DEVICES := skyworth,sk-d840n zte,133
++  KERNEL_NAME := Image
++  KERNEL = kernel-bin | skd840n-gzip | uImage gzip
++  KERNEL_SUFFIX := .uImage
++  KERNEL_SIZE := 8192k
++  KERNEL_DEPENDS += $$(TOPDIR)/scripts/skd840n-mkgzip.py
++  BLOCKSIZE := 128k
++  PAGESIZE := 2048
++  # include/image.mk names the artifact $(DEVICE_IMG_PREFIX)-$(fstype)-$(imagename),
++  # i.e. ...-skyworth_sk-d840n-jffs2-128k-rootfs.jffs2. `Image/mkfs/jffs2/sub`
++  # already appends the EOF mark, so the rootfs only needs to be concatenated.
++  IMAGE/rootfs.jffs2 := append-rootfs
++  # The kernel member is $(IMAGE_KERNEL), i.e. the uImage built above, and OpenWrt
++  # stages the device dtb as $(KDIR)/image-<dts>.dtb, so the tar carries the same
++  # three files the raw flasher writes. base-files/lib/upgrade/platform.sh puts
++  # them back by partition label (root first, kernel last).
++  IMAGE/sysupgrade.bin := sysupgrade-tar dtb=$$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb | append-metadata
++  IMAGES := rootfs.jffs2 sysupgrade.bin
+ endef
+-TARGET_DEVICES += zte_zxslc-sr1010-flash
++TARGET_DEVICES += skyworth_sk-d840n
+ 
+ $(eval $(call BuildImage))
+diff --git a/target/linux/zte/zx279133/config-6.18 b/target/linux/zte/zx279133/config-6.18
+index 3b0a814..25c4dd4 100644
+--- a/target/linux/zte/zx279133/config-6.18
++++ b/target/linux/zte/zx279133/config-6.18
+@@ -120,13 +120,11 @@ CONFIG_TCP_CONG_ADVANCED=y
+ # CONFIG_TCP_CONG_BIC is not set
+ # CONFIG_TCP_CONG_WESTWOOD is not set
+ # CONFIG_TCP_CONG_HTCP is not set
+-CONFIG_NETFILTER=y
+ CONFIG_NETFILTER_XTABLES_LEGACY=y
+ CONFIG_BRIDGE=y
+ CONFIG_BRIDGE_VLAN_FILTERING=y
+ CONFIG_NET_DSA=y
+ CONFIG_VLAN_8021Q=y
+-CONFIG_NET_SCHED=y
+ CONFIG_NET_SCH_FQ_CODEL=y
+ CONFIG_NET_SCH_DEFAULT=y
+ CONFIG_DEFAULT_FQ_CODEL=y
+@@ -219,7 +217,7 @@ CONFIG_MVMDIO=y
+ # into the kernel. The directory is relative to the kernel tree, which sits next
+ # to this tree (scripts/configure-sr1010-flash.sh checks that).
+ CONFIG_EXTRA_FIRMWARE="zte/zx279133/mcode_intel.bin"
+-CONFIG_EXTRA_FIRMWARE_DIR="../../immortalwrt/target/linux/zte/zx279133/firmware"
++CONFIG_EXTRA_FIRMWARE_DIR="/home/opc/zx279133-ponwrt-build/openwrt/target/linux/zte/zx279133/firmware"
+ CONFIG_NVMEM_LAYOUT_ZTE_TAGS=y
+ CONFIG_HWMON=y
+ CONFIG_SENSORS_ZX279133_PVT=y
+@@ -288,7 +286,7 @@ CONFIG_HW_RANDOM_VIRTIO=y
+ # CONFIG_HW_RANDOM_HISTB is not set
+ # CONFIG_HW_RANDOM_CAVIUM is not set
+ # CONFIG_HW_RANDOM_CN10K is not set
+-# CONFIG_DEVMEM is not set
++CONFIG_DEVMEM=y
+ # CONFIG_I2C_HELPER_AUTO is not set
+ CONFIG_I2C_ALGOBIT=y
+ CONFIG_I2C_ALTERA=y
+@@ -595,14 +593,14 @@ CONFIG_DEBUG_FS=y
+ # CONFIG_SLUB_DEBUG is not set
+ CONFIG_SCHED_STACK_END_CHECK=y
+ CONFIG_PANIC_ON_OOPS=y
+-CONFIG_PANIC_TIMEOUT=1
++CONFIG_PANIC_TIMEOUT=0
+ CONFIG_RCU_CPU_STALL_TIMEOUT=60
+ # CONFIG_RCU_TRACE is not set
+ # CONFIG_FTRACE is not set
+ CONFIG_ATOMIC64_SELFTEST=y
+ # The vendor bootloader passes vendor root= arguments; the rootfs comes from
+ # the zx279133-rootfs MTD device registered after the seven fixed partitions.
+-CONFIG_CMDLINE="console=ttyAMA0,115200n8 root=/dev/mtdblock7 rootfstype=squashfs ro rootwait"
++CONFIG_CMDLINE="console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait clk_ignore_unused pd_ignore_unused"
+ CONFIG_CMDLINE_FORCE=y
+ 
+ # The generic OpenWrt baseline switches these upper-level options off, which drops
+@@ -629,3 +627,70 @@ CONFIG_ZTE_ZX279133_CPUFREQ_PROBE=y
+ CONFIG_PWM=y
+ CONFIG_PWM_ZX279133=y
+ CONFIG_REGULATOR_PWM=y
++CONFIG_REALTEK_PHY=y
++CONFIG_ZTE_ZX279133_SWITCH=y
++CONFIG_ZTE_ZX279133_RGMII=y
++CONFIG_USB_LEDS_TRIGGER_USBPORT=y
++CONFIG_PSTORE=y
++CONFIG_PSTORE_CONSOLE=y
++CONFIG_PSTORE_RAM=y
++CONFIG_MAGIC_SYSRQ=y
++CONFIG_MAGIC_SYSRQ_SERIAL=y
++CONFIG_DETECT_HUNG_TASK=y
++CONFIG_SOFTLOCKUP_DETECTOR=y
++CONFIG_IKCONFIG=y
++CONFIG_IKCONFIG_PROC=y
++CONFIG_DYNAMIC_DEBUG=y
++CONFIG_DYNAMIC_DEBUG_CORE=y
++# CONFIG_CFG80211 is not set
++CONFIG_CC_OPTIMIZE_FOR_SIZE=y
++# CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set
++CONFIG_NETFILTER=y
++CONFIG_NETFILTER_ADVANCED=y
++CONFIG_NETFILTER_INGRESS=y
++CONFIG_NETFILTER_EGRESS=y
++CONFIG_NETFILTER_NETLINK=y
++CONFIG_NF_CONNTRACK=y
++CONFIG_NF_CONNTRACK_MARK=y
++CONFIG_NF_CONNTRACK_ZONES=y
++CONFIG_NF_CONNTRACK_EVENTS=y
++CONFIG_NF_NAT=y
++CONFIG_NF_TABLES=y
++CONFIG_NF_TABLES_INET=y
++CONFIG_NF_TABLES_IPV4=y
++CONFIG_NF_TABLES_IPV6=y
++CONFIG_NF_TABLES_NETDEV=y
++CONFIG_NFT_CT=y
++CONFIG_NFT_NAT=y
++CONFIG_NFT_MASQ=y
++CONFIG_NFT_REDIR=y
++CONFIG_NFT_REJECT=y
++CONFIG_NFT_REJECT_INET=y
++CONFIG_NF_REJECT_IPV4=y
++CONFIG_NF_REJECT_IPV6=y
++CONFIG_NFT_REJECT_IPV4=y
++CONFIG_NFT_REJECT_IPV6=y
++CONFIG_NFT_FIB=y
++CONFIG_NFT_FIB_INET=y
++CONFIG_NFT_FIB_IPV4=y
++CONFIG_NFT_FIB_IPV6=y
++CONFIG_NF_LOG_SYSLOG=y
++CONFIG_NFT_LOG=y
++CONFIG_NFT_LIMIT=y
++CONFIG_NFT_QUOTA=y
++CONFIG_NFT_NUMGEN=y
++CONFIG_NFT_FWD_NETDEV=y
++CONFIG_NF_FLOW_TABLE=y
++CONFIG_NF_FLOW_TABLE_INET=y
++CONFIG_NFT_FLOW_OFFLOAD=y
++CONFIG_VETH=y
++CONFIG_NET_SCHED=y
++CONFIG_NET_CLS=y
++CONFIG_NET_CLS_ACT=y
++CONFIG_NET_CLS_FLOWER=y
++CONFIG_NET_SCH_INGRESS=y
++CONFIG_NET_XGRESS=y
++CONFIG_NET_ACT_GACT=y
++CONFIG_NET_ACT_MIRRED=y
++CONFIG_NET_ACT_PEDIT=y
++CONFIG_NET_ACT_CSUM=y
+diff --git a/target/linux/zte/zx279133/target.mk b/target/linux/zte/zx279133/target.mk
+index a30a581..eddb95f 100644
+--- a/target/linux/zte/zx279133/target.mk
++++ b/target/linux/zte/zx279133/target.mk
+@@ -8,7 +8,7 @@ KERNELNAME:=Image dtbs
+ DEFAULT_PACKAGES.tweak:=
+ DEFAULT_PACKAGES += \
+ 	dnsmasq ethtool ip-full \
+-	luci-base luci-mod-admin-full luci-theme-bootstrap \
++	luci-base luci-mod-admin-full luci-theme-argon \
+ 	uhttpd uhttpd-mod-ubus \
+ 	openssh-sftp-server
+ 

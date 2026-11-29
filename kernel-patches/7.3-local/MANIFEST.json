@@ -1,0 +1,120 @@
+{
+  "series": "kernel-patches/7.3-local",
+  "purpose": "This repository's own changes to the 7.3 tree. It is applied AFTER kernel-patches/7.3 (cnjn's series), and it only contains changes that were measured on this board - values the vendor's own module and this board's flashed image agree on.",
+  "applies_after": "kernel-patches/7.3",
+  "base": {
+    "version": "7.3.4",
+    "source_tar_sha256": "b11b6df8295e8e991ff040b71aaa4994a8b55caa23b6b092907f195b5840fd1f",
+    "upstream_commit": "31e2ac4ded9c8896c7aefd3dcb9a46ef77440fbd"
+  },
+  "patches": [
+    {
+      "file": "100-sk-idm-measured-fixes.patch",
+      "sha256": "b10218362e2c885f20d6c00fb5bbef2862b7b058ece560d48b6549610a86cf29",
+      "bytes": 6846,
+      "what": "The IDM register values this board was measured at: the control word's bit 24 and bit 13, the RX retev threshold at +0x0010, the per-queue routing words, the interrupt mask and the source-to-IRQ routing, the descriptor depth, and the words at +0x0490, +0x2c8, +0x124 and +0xbc. The buffer-pool layout is deliberately NOT here: the 7.3 tree has no jumbo pool, so that part needs a patch of its own."
+    },
+    {
+      "file": "110-sk-idm-rx-frame-offset.patch",
+      "sha256": "1c7f8c46ddbfa25b439bf7fb027d32211497cb89c92fc59b4a07630b6e12ec07",
+      "bytes": 8908,
+      "what": "The RX frame lands 0x80 bytes into the buffer the driver hands to the IDM on this board - run 160 printed a whole ARP request and a whole IP/UDP frame at buffer + 0x80 while the driver looked at the head of the page. Four places move together: the page pool's .offset (which is what the cache invalidation and the device-side sync are taken from), the frame's data pointer, the XDP buffer, and the AF_XDP pool size check. The offset is a read-only module parameter so that one boot with zx279133.rx_frame_offset=0 can settle it on the hardware."
+    },
+    {
+      "file": "120-sk-idm-bp-refill-protocol.patch",
+      "sha256": "aa047d626db7c4c06f3c2c50ad59c9488b3301155f4dd6b5d36896c93a02c7ca",
+      "bytes": 2223,
+      "what": "IDM+0x100 takes the buffer count encoded, not the count: the vendor's idm_new_bp_update() writes one 0x400 pulse per 1024 buffers and then the remainders. The 7.3 tree writes the count itself and posts 2048 buffers at start-up, which is exactly a multiple of 1024 - so the hardware is told the pool is empty at every boot. The 7.3 tree has a single pool, so only the vendor's normal-pool field is written."
+    },
+    {
+      "file": "130-sk-lan-control-transaction.patch",
+      "sha256": "ae88de05bdf9357c3f01662746cb1a9334545b50cb0a5b60ad00f849dcf03942",
+      "bytes": 7267,
+      "what": "The LAN service grows a control transaction, which is what the 9132 switch driver needs: a control sequence restores the XMAC image and then the XPCS image, and the XPCS restore takes the XMAC lock itself, so the transaction cannot be the XMAC lock. The patch adds the second mutex (lan_control_lock), the two service operations (control_begin and control_end), the parent's implementation of them, the Kconfig entry for the 9132 switch driver and the Makefile line that builds it."
+    },
+    {
+      "file": "140-sk-pon-omci-transport.patch",
+      "sha256": "99a75ffe459bf519f8ddaa3adcbe112d525309b5b798085629d26942fb857b28",
+      "bytes": 9129,
+      "what": "The XG-PON activation glue and the OMCI transport get their four hooks in the 7.3 tree. The optical RX signal detect is a GPIO on this board and the 7.3 tree's main.c had no GPIO at all, so the patch adds the work that polls it, the loss-of-signal LED trigger the board device tree names, the attach and the stop around the WAN netdev, the carrier kick in the link-up path, and the management queue's prepare in the transmit path. The tree's struct zx279133_eth grows the fields these need, and the three new objects join the NPU module."
+    },
+    {
+      "file": "150-sk-9132-switch-programming.patch",
+      "sha256": "d7d6cc44d1f265bfaae9d842e17c7c1af98a2e5f53c13eb12634ac2fee8a206e",
+      "bytes": 71010,
+      "what": "The 9132 switch chip's own programming, moved from the 6.18 generation's np.c word for word: the per-port words, the flood groups, the CPU path, the outport map, the isolation matrix, the protocol action table and the PHY enable. The 7.3 tree had the chip's DSA front end and none of this, so the four jacks and the 2.5G port were registered and never configured. The patch also adds the ERAM table bookkeeping the switch tables need - the SE allocator hands the blocks out in order, so a table's base is not a constant - and records the descriptors where the allocation happens. The IDM's source port is the 9132's PPU number, so the PPU is mapped onto the transport VID range, and the transmit drain reclaims the OMCI management queue that shares the ring."
+    },
+    {
+      "file": "160-sk-tx-fault-isolation.patch",
+      "sha256": "254174b3169bc14dd438339bec018e858c827cd86b856191bb5d9bc24dfa32fc",
+      "bytes": 24508,
+      "what": "The TX fault isolation model of the 6.18 generation, moved into the 7.3 tree. The tree believed the TX completion counter: an impossible delta was clamped to the number of pending frames and the slots were freed, which releases a buffer the DMA may still own. The ring is now quarantined instead, both logical TX devices are stopped, and a recovery worker flushes the ring, reclaims it and restarts the shared datapath at most once per real completion - a watchdog that keeps firing must not become a reset loop. A datapath that cannot be brought back up is marked failed and the next user restores it."
+    },
+    {
+      "file": "170-sk-rx-delivery-safety.patch",
+      "sha256": "58772d4cd557c7d9697e20f4a38d2f3580f52b79156193cd1784795b0ec0a35e",
+      "bytes": 12173,
+      "what": "The RX delivery path of the 6.18 generation, moved into the 7.3 tree. The tree rewrote the L2 header on every frame of the CPU's LAN queues, including the frames that carry an Ethernet type field: that shifts the IP header four bytes to the right and drops every IPv4 and IPv6 frame for a total length of 0x0800. The rewrite is now guarded by a test for the type field. Three places that read past the end of what they had are fixed as well - the ARP branch of the rewrite, the delivery path's read of the frame as an Ethernet header, and the frame an XDP program may have moved. A frame is no longer handed up as CHECKSUM_UNNECESSARY on the strength of the PPU's parsed flag, which says the packet was taken apart and not that its checksum was verified. And a buffer is now handed back to the hardware with the whole window it writes into synchronised, because the IDM is not coherent with the CPU's cache. The 6.18 generation's own page pool layout is left alone: each tree's CPU-side synchronisation is written for its own offset, and moving one without the other would offset the frame twice."
+    },
+    {
+      "file": "180-sk-tx-isolation-stats.patch",
+      "sha256": "f09f0503fc0fb8db9659bec72e9e4171e5b34b7e46a2390b2eb9b8eee38d1e19",
+      "bytes": 2995,
+      "what": "The TX fault isolation's four counters - how often a completion counter could not be trusted, how often a recovery was asked for, how often the shared datapath was restarted and how often the recovery failed - are published through the driver's ethtool statistics table, so 'ethtool -S' prints them. The 160 patch counts them and the tree reads them nowhere: a board whose ring was quarantined looks exactly like a board that never had a problem. The four are added at the end of the enum and at the end of the name table, in the same order, so the indices of the existing statistics do not move, and they are read under the lock that increments them."
+    },
+    {
+      "file": "190-sk-datapath-restore-on-conduit-open.patch",
+      "sha256": "153573ddeab3e573ac9202c8b15aacc75670028022a98e452ee7981efe6ddc72",
+      "bytes": 3038,
+      "what": "The way back from a datapath that could not be brought up. The 6.18 generation had one - the conduit's open restored a failed datapath - and the tree here had none that an operator could reach: the WAN and the LAN service each restore it only when a second user is already there, and a datapath that failed leaves the hardware unprepared, so the tree's hardware check refused the open before any restore could run. The restore therefore comes first and the hardware check after it. DSA opens the conduit when a user port comes up, so 'ip link set lan1 down && up' is what brings the board back. On a healthy datapath the restore returns at once and nothing changes."
+    },
+    {
+      "file": "200-sk-9132-vendor-sdt-table-set.patch",
+      "sha256": "d443ba59930011ce4f5eef174d89755f2019144ea38c6c187fbda7b0c510b38f",
+      "bytes": 17483,
+      "what": "The switch engine's table set, taken from the module this board actually loads. The 7.3 tree declared the generic np.ko's set - a module that is not on this board - and wrote four table bases as constants that belong to that set. The MF extension table (SDT 0x7d) is not in it at all, so the switch engine was never told about it, the driver found no base for it and the 9132's port init failed with -EINVAL: the switch driver's probe failed and the 7.3.4 image came up with no network interface. The tables the two sets share were declared with another width, so the hardware would have read them at another address. The vendor's list is now used, the driver's own three tables (0x00, 0x04, 0x06) follow it, and every base is looked up by the table's id - the ERAM allocator hands the blocks out in order out of a pool that starts at block 12288, so a base is the sum of the depths before it, not a constant. The MF extension entry's port attribute word moves from word 3 to word 0: the vendor's port_attr_def_*_set() helpers patch the byte at offset 3 and write the entry back, and the board's ERAM dump shows 0x96040001 in word 0 with the other three words empty. The entry that belonged to the old sdt 0x10 is gone, and the factory's port type entries follow the port type table's base."
+    },
+    {
+      "file": "210-sk-ppu-microcode-board-blob.patch",
+      "sha256": "86168a0cf21579453ee91a1af3fe775effe6b7688a8a6e5f30c43a49a1e2526a",
+      "bytes": 7086,
+      "what": "The PPU's microcode has to be this board's own.  The 7.3 driver compared the blob's crc32 against one value, 0xef1d7647, which is the SR1010's - the same SoC on a different board - while this board's own blob is 0xc839b946, the vendor's /etc/mcode/mcode_133.bin read out of this board's flash.  A PPU running the other board's blob does not forward this board's frames: they stall inside the PPU, every netdev's counters stay at zero and the ARP table stays empty (docs/75, measured with a 7500-frame flood).  The port-flow table is in the blob as well and was the other board's too.  The patch gives the driver the two constants the 6.18 generation has - the board's own crc and the crc of the one blob the RX-hash hook may be installed on - installs the hook only for that blob, and says in words which blob it got: a blob that is not this board's own is reported as one the PPU will not forward frames with.  The VID-key calibration belongs to the same blob as the hook and still refuses any other firmware, now with the reason printed."
+    },
+    {
+      "file": "220-sk-lan-egress-port.patch",
+      "sha256": "8c0a43dd72a6c967a605dab4e099e7bc5bc9141c9a7616aabb5ad783d5d9e64a",
+      "bytes": 8535,
+      "what": "The LAN egress has to name the jack the frame is for.  The tree wrote the chip port 5 - XMAC0, a MAC with no peer on this board - into every LAN frame, so a frame the CPU sent to a jack was aimed at a MAC that has no peer and left the chip nowhere, while the transport VID the DSA tagger had put on the frame was neither read nor taken off.  The patch reads the VID, takes the tag off and puts the chip port it names (the VID less 58, the same mapping the receive path uses in reverse) into the descriptor output port field, and writes the vendor LAN path fourth metadata word 0x003e0000 instead of the PON control word.  The fallback port for a frame without a transport VID moves from 5 to 2, the second UNI jack."
+    },
+    {
+      "file": "230-sk-lan-transport-vid63.patch",
+      "sha256": "91198cd9d14969e00af426cefac381432ad7bdaf5bdd5a9e9c8d629c14200280",
+      "bytes": 5529,
+      "what": "The 2.5G jack's transport VID has to be in the tree's range.  The 9132 has five jacks: the four UNI ports carry the transport VIDs 59..62, and the 2.5G jack is the fifth one - the vendor's outerphy, PPU 5 - which is DSA port 8 and carries the transport VID 63.  The board layer already widens the tagger's own range to that port (USER_PORT_MAX 8), so a frame that comes in on the 2.5G jack is dispatched to the right port and the receive side of the jack works.  The tree's own copy of the range stopped at 62, and that is what the transmit side reads: the tagger writes the transport VID of the port a frame is for onto the frame as it leaves for a jack, so the frame the CPU sends to the 2.5G jack leaves with a VID of 63, the LAN egress does not recognise it as one of ours, and it neither takes the tag off the frame nor reads the chip port out of it - the frame leaves the chip aimed at the fallback port with the tag still on it, and the client on the 2.5G jack sees nothing.  The patch widens the range to 59..63, which is what the 6.18 generation has and what its 2.5G jack works with (docs/UPSTREAM-2G5-LANE-FIX section 12.7), and gives the table of the logical LAN ports' MF extension entries the fifth entry that goes with the fifth VID: without it the table, which is indexed by the VID, is read one entry past its end.  That fifth entry is the one number in the table that is not a measurement - the factory system has four LAN ports and no fifth - so it continues the two runs the four measured entries show (word 1 by 0x00a00a00, word 2 by 0x28) and is the 6.18 generation's entry word for word.  The static assertion that ties the table to the range comes with it."
+    },
+    {
+      "file": "240-sk-lan-tcp-csum.patch",
+      "sha256": "7dc94a28232362099ddd55d157bf528ca9d5047f2cd356ff7881de82c42cdb72",
+      "bytes": 3206,
+      "what": "The transmit checksum has to be computed in software.  The chip's transmit path can add up the pseudo header of a TCP segment, but nothing writes the finished checksum into the header of the frame that leaves for a client, and the driver asked for NETIF_F_HW_CSUM on that basis: the stack handed the checksum over instead of computing it, so every TCP frame the board sent went out with a placeholder in the TCP header.  Measured on the board with the client on the 2.5G jack: the frames the board sent carried a checksum that does not verify - the same value in every retransmission, while the timestamp option inside those same frames changed every time - and the peer dropped them without a word, although its SYN-ACK came back over the wire; ICMP over the same path was perfect in both directions.  The board's own counters read tx_hw_csum_packets 127 and tx_sw_csum_packets 0.  The patch turns the flag off, so the stack computes the checksum in software and the frames that leave the chip carry a correct one.  The price is the checksum arithmetic in the CPU, which is what the hardware was supposed to save.  The 6.18 generation declares the same half-working checksum, so its TCP was broken in the same way; what it never did was measure TCP rather than ICMP."
+    },
+    {
+      "file": "250-sk-zx279133-ipsec-clocks.patch",
+      "sha256": "6892fa661cb48a9d3582c5050d457e3e6476f0e678385c1d876dea58ee40b80e",
+      "bytes": 3786,
+      "what": "Describe the four IPsec and SEC gates and the read-only SEC work clock mux through TOPCRM."
+    },
+    {
+      "file": "260-sk-zx279133-ipsec-dt.patch",
+      "sha256": "cd7ea9ee510d96f975b8b939f580785a356144806ca23b32804f083d6c1badd7",
+      "bytes": 2855,
+      "what": "Describe the disabled IPsec engine, four clocks, reset line, TRNG window and interrupts."
+    },
+    {
+      "file": "270-sk-zx279133-ipsec-kat.patch",
+      "sha256": "4a59a25d7e16b9d164c353bb269d3eabcd245e6eaf47d264198a3c5a6c05e602",
+      "bytes": 1130,
+      "what": "Wire the disabled-by-default AES diagnostic and opt-in ECB provider from the SK-D840N 7.3 board layer."
+    }
+  ]
+}
