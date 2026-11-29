@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/dts-v1/;
+
+/*
+ * Skyworth SK-D840N — ZX279133 XG-PON ONU (community U-Boot, raw SPI-NAND).
+ *
+ * Shares the exact optical/NPU hardware with the ZWRT xgpon-onu family
+ * (SG350H/F7005MV3): 1x 2.5G XMAC0/UNI-SerDes + 3x 1G direct-GE +
+ * XG-PON/GPON MAC on pon_serdes + BOSA on I2C. Only the flash map differs:
+ * SK-D840N boots a legacy layout with root=/dev/mtdblock5 rootfstype=jffs2:
+ *
+ *   mtd0 boot            0x00000000 0x00200000  (2M, ro)
+ *   mtd1 kernel          0x00200000 0x00800000  (8M, uImage)
+ *   mtd2 dtb             0x00a00000 0x00100000  (1M, bare dtb)
+ *   mtd3 parameter tags  0x00b00000 0x00400000  (4M, ro)
+ *   mtd4 root            0x00f00000  root_size  (jffs2, ~240M)
+ *   mtd5 scratch         0xff000000 0x00100000  (1M)
+ *
+ * NOTE: the community U-Boot boots a bare dtb from its own partition, so the
+ * in-flash DTB is produced separately (see image/Makefile). This DTS is used
+ * to build both the kernel-embedded FDT and that standalone dtb blob.
+ */
+
+#include <dt-bindings/input/input.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "Skyworth SK-D840N";
+	compatible = "skyworth,sk-d840n", "zte,zx279133";
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+/* 2.5G LAN1: external GPY211C on MDIO1, same wiring as SG350H. */
+&mdio1 {
+	status = "okay";
+
+	gpy211c: ethernet-phy@7 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <0x7>;
+	};
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&gpy211c>;
+};
+
+&direct_ge_ports {
+	port@1 { label = "lan2"; };
+	port@2 { label = "lan3"; };
+	port@3 { label = "lan4"; };
+};
+
+/* Optical transmitter power-enable pad. Verify against board schematic: the
+ * xgpon-onu template default is gpio0 9 (p0-8); override here only if the
+ * SK-D840N BOSA uses a different pad. */
+&pon_port {
+	txp-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+};
+
+/*
+ * Raw SPI-NAND flash, legacy uImage/bare-dtb/jffs2 layout. No mtd-concat, no
+ * UBI: the community U-Boot reads kernel + dtb into RAM and passes
+ * root=/dev/mtdblock5 rootfstype=jffs2.
+ */
+&spifc {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "kernel";
+				reg = <0x00200000 0x00800000>;
+			};
+
+			partition@a00000 {
+				label = "dtb";
+				reg = <0x00a00000 0x00100000>;
+			};
+
+			partition@b00000 {
+				label = "parameter tags";
+				reg = <0x00b00000 0x00400000>;
+				read-only;
+			};
+
+			partition@f00000 {
+				label = "root";
+				reg = <0x00f00000 0x0f000000>;
+			};
+
+			partition@ff00000 {
+				label = "scratch";
+				reg = <0x0ff00000 0x00100000>;
+			};
+		};
+	};
+};
