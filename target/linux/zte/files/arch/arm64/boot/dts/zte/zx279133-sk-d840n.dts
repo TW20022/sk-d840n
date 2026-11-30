@@ -61,13 +61,22 @@
 	};
 };
 
-/* 2.5G LAN1: external GPY211C on MDIO1, same wiring as SG350H. */
+/*
+ * 2.5G LAN1: external Realtek RTL8226-CG on MDIO1 address 5.
+ *
+ * SG350H uses a GPY211C at MDIO1:7, but SK-D840N does not: the vendor
+ * 4.19 board data names `phy_RTL8226` and the 7.3 kernel reports
+ * "MDIO device at address 7 is missing".  Binding the wrong PHY leaves
+ * LAN1 without a carrier, especially at 100M.  RTL8226 is a C45 PHY and
+ * the in-tree realtek driver matches it by PHY ID, so the generic C45
+ * compatible string is the correct binding here.
+ */
 &mdio1 {
 	status = "okay";
 
-	gpy211c: ethernet-phy@7 {
-		compatible = "ethernet-phy-ieee802.3-c22";
-		reg = <0x7>;
+	rtl8226: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
 	};
 };
 
@@ -77,7 +86,7 @@
 
 &nppt {
 	label = "lan1";
-	phy-handle = <&gpy211c>;
+	phy-handle = <&rtl8226>;
 };
 
 &direct_ge_ports {
