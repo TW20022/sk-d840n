@@ -34,6 +34,10 @@ do_zte_ubi_overlay_prepare() {
 		board="$(tr '\0' '\n' < /proc/device-tree/compatible | head -n1)"
 	fi
 	[ "$board" = "zte,zx279133-sr1010" ] && return 0
+	# SK-D840N uses raw jffs2 on mtd5; never touch UBI on this board.
+	case "$board" in
+		skyworth,sk-d840n|skyworth_sk-d840n|zte,133) return 0 ;;
+	esac
 
 	mtd_idx="$(sed -n 's/^mtd\([0-9]\+\):.*"\(ubi\|rootfs_data\)"$/\1/p' /proc/mtd 2>/dev/null | head -n1)"
 	[ -n "$mtd_idx" ] || return 0

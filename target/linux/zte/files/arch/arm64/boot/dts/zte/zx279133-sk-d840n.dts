@@ -2,19 +2,24 @@
 /dts-v1/;
 
 /*
- * Skyworth SK-D840N — ZX279133 XG-PON ONU (community U-Boot, raw SPI-NAND).
+ * Skyworth SK-D840N — ZX279133 XG-PON ONU (huxiangjs community U-Boot, raw SPI-NAND).
  *
- * Shares the exact optical/NPU hardware with the ZWRT xgpon-onu family
- * (SG350H/F7005MV3): 1x 2.5G XMAC0/UNI-SerDes + 3x 1G direct-GE +
- * XG-PON/GPON MAC on pon_serdes + BOSA on I2C. Only the flash map differs:
- * SK-D840N boots a legacy layout with root=/dev/mtdblock5 rootfstype=jffs2:
+ * Optical/NPU hardware is shared with the ZWRT xgpon-onu family
+ * (SG350H/F7005MV3). The flash map is the huxiangjs/vendor 4.19 "native241"
+ * layout, byte-for-byte identical to the DTB decompiled from the running
+ * stock system (decompiled/sk-d840n-community-4.19.dts, part@256):
  *
- *   mtd0 boot            0x00000000 0x00200000  (2M, ro)
- *   mtd1 kernel          0x00200000 0x00800000  (8M, uImage)
- *   mtd2 dtb             0x00a00000 0x00100000  (1M, bare dtb)
- *   mtd3 parameter tags  0x00b00000 0x00400000  (4M, ro)
- *   mtd4 root            0x00f00000  root_size  (jffs2, ~240M)
- *   mtd5 scratch         0xff000000 0x00100000  (1M)
+ *   mtd1 boot             0x00000000 0x00200000  (2M, ro)
+ *   mtd2 kernel           0x00200000 0x00800000  (8M, uImage)
+ *   mtd3 dtb              0x00a00000 0x00100000  (1M, bare dtb)
+ *   mtd4 parameter tags   0x00b00000 0x00400000  (4M, ro)
+ *   mtd5 root             0x00f00000 0x0f100000  (241M, jffs2, to end of chip)
+ *
+ * The installed huxiangjs U-Boot hard-codes `root=/dev/mtdblock5`. The mtdN
+ * numbering is therefore PINNED with /aliases mtd1..mtd5 below, so root is
+ * always mtd5 regardless of CONFIG_MTD_PARTITIONED_MASTER. There is NO
+ * separate scratch partition and NO `rootfstype=squashfs`: both would move
+ * root off mtd5 (or mount it as the wrong fs) and produce a silent VFS panic.
  *
  * NOTE: the community U-Boot boots a bare dtb from its own partition, so the
  * in-flash DTB is produced separately (see image/Makefile). This DTS is used
@@ -28,6 +33,21 @@
 / {
 	model = "Skyworth SK-D840N";
 	compatible = "skyworth,sk-d840n", "zte,zx279133";
+
+	aliases {
+		/* Pin /dev/mtdN numbering: root MUST stay mtd5 for the stock U-Boot. */
+		mtd1 = &bootpart;
+		mtd2 = &kernelpart;
+		mtd3 = &dtbpart;
+		mtd4 = &tagspart;
+		mtd5 = &rootpart;
+	};
+
+	chosen {
+		/* Must match CONFIG_CMDLINE (FORCE=y) and sk-layout-check. */
+		bootargs = "console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait";
+		stdout-path = "serial0:115200n8";
+	};
 
 	keys {
 		compatible = "gpio-keys";
@@ -66,17 +86,14 @@
 	port@3 { label = "lan4"; };
 };
 
-/* Optical transmitter power-enable pad. Verify against board schematic: the
- * xgpon-onu template default is gpio0 9 (p0-8); override here only if the
- * SK-D840N BOSA uses a different pad. */
+/* Optical transmitter power-enable pad. */
 &pon_port {
 	txp-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
 };
 
 /*
- * Raw SPI-NAND flash, legacy uImage/bare-dtb/jffs2 layout. No mtd-concat, no
- * UBI: the community U-Boot reads kernel + dtb into RAM and passes
- * root=/dev/mtdblock5 rootfstype=jffs2.
+ * Raw SPI-NAND, huxiangjs native241 layout: five fixed partitions, bare
+ * uImage + bare dtb + jffs2 root. No mtd-concat, no UBI, no scratch.
  */
 &spifc {
 	status = "okay";
@@ -86,41 +103,37 @@
 		reg = <0>;
 		spi-max-frequency = <50000000>;
 
+		/delete-node/ partitions;
 		partitions {
 			compatible = "fixed-partitions";
 			#address-cells = <1>;
 			#size-cells = <1>;
 
-			partition@0 {
+			bootpart: partition@0 {
 				label = "boot";
 				reg = <0x00000000 0x00200000>;
 				read-only;
 			};
 
-			partition@200000 {
+			kernelpart: partition@200000 {
 				label = "kernel";
 				reg = <0x00200000 0x00800000>;
 			};
 
-			partition@a00000 {
+			dtbpart: partition@a00000 {
 				label = "dtb";
 				reg = <0x00a00000 0x00100000>;
 			};
 
-			partition@b00000 {
+			tagspart: partition@b00000 {
 				label = "parameter tags";
 				reg = <0x00b00000 0x00400000>;
 				read-only;
 			};
 
-			partition@f00000 {
+			rootpart: partition@f00000 {
 				label = "root";
-				reg = <0x00f00000 0x0f000000>;
-			};
-
-			partition@ff00000 {
-				label = "scratch";
-				reg = <0x0ff00000 0x00100000>;
+				reg = <0x00f00000 0x0f100000>;
 			};
 		};
 	};
