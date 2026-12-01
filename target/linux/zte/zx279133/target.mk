@@ -6,7 +6,7 @@ KERNELNAME:=Image dtbs
 
 # ZX279133 SoC-wide default hardware acceleration & diagnostics packages:
 # 1. NPPT NPU L2/L3/VLAN/PPPoE/NAT44/NAT66/4in6 flowtable hardware offload
-# 2. Cross-family tunnel fastpath (DS-Lite/MAP-E/IPIP6, 6in4/6rd, IPIP, GRE, WG, VXLAN)
+# 2. Cross-family tunnel fastpath (DS-Lite/MAP-E/IPIP6, 6in4/6rd, IPIP, GRE, VXLAN)
 # 3. Unified NPU Smart SQM v5 + 32 MiB se-ddr (enabled
 #    across SR1010 and PON ONUs via routers.mk/pon-onus.mk; experimental_sqm=0 default)
 # 4. BTTL SEC + TRNG hardware crypto (24 algs: AES-GCM/RFC4106/CCM/CBC/CTR/ECB,
@@ -25,15 +25,12 @@ DEFAULT_PACKAGES += \
 	kmod-ipip \
 	kmod-gre \
 	kmod-gre6 \
-	kmod-wireguard \
 	kmod-vxlan \
 	ds-lite \
 	6in4 \
 	6rd \
 	gre \
-	wireguard-tools \
 	luci-proto-ipv6 \
-	luci-proto-wireguard \
 	luci-proto-gre \
 	ethtool \
 	kmod-ipsec \
