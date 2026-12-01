@@ -14,6 +14,10 @@ if [ -s "$world" ] && [ "$(tail -c 1 "$world" | wc -l)" -eq 0 ]; then
 	printf '\n' >> "$world"
 fi
 
+# Only register packages that actually exist in apk's installed database;
+# a name in world that apk does not know breaks later apk operations.
+apk info -e >/dev/null 2>&1 || exit 0
+
 for pkg in \
 	kmod-zte-npu \
 	kmod-zte-npu-pon \
@@ -30,6 +34,7 @@ for pkg in \
 	zte-pon-tools \
 	zx-sec-ctl
 do
+	apk info -e "$pkg" >/dev/null 2>&1 || continue
 	grep -qxF "$pkg" "$world" || printf '%s\n' "$pkg" >> "$world"
 done
 
