@@ -35,7 +35,11 @@ endef
 
 define Package/zte-pon-tools/install
 	$(INSTALL_DIR) $(1)/etc/config $(1)/etc/init.d $(1)/etc/uci-defaults \
-		$(1)/lib/preinit $(1)/usr/bin $(1)/usr/sbin
+		$(1)/lib/preinit $(1)/usr/bin $(1)/usr/sbin \
+		$(1)/usr/share/zte-pon/calib/GN28L95_datas \
+		$(1)/usr/share/zte-pon/calib/GN28L97_datas
+	$(CP) ./files/calib/GN28L95_datas/* $(1)/usr/share/zte-pon/calib/GN28L95_datas/
+	$(CP) ./files/calib/GN28L97_datas/* $(1)/usr/share/zte-pon/calib/GN28L97_datas/
 	$(INSTALL_CONF) ./files/pon.config $(1)/etc/config/pon
 	$(INSTALL_BIN) ./files/zte-pon-mac.init $(1)/etc/init.d/zte-pon-mac
 	$(INSTALL_BIN) ./files/zte-pond.init $(1)/etc/init.d/zte-pond

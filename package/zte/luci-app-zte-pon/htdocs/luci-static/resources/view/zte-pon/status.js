@@ -281,9 +281,12 @@ return view.extend({
 	buildOpticalCard: function(st) {
 		var opt = st.optical || {};
 		var calibStatus = opt.calib_busy ? 'busy' : (opt.calib_status || _('unknown'));
+		if (opt.calib_status === 'blank_eeprom' || opt.calib_status === 'needs_manual')
+			calibStatus = _('%s (needs manual confirmation)').format(opt.calib_status);
 		var calibTone = (opt.calib_status === 'applied' || opt.calib_status === 'already_calibrated')
 			? 'ok'
-			: (opt.calib_status === 'partition_present' || opt.calib_busy ? 'warn' : 'err');
+			: (opt.calib_status === 'partition_present' || opt.calib_status === 'blank_eeprom' ||
+			   opt.calib_status === 'needs_manual' || opt.calib_busy ? 'warn' : 'err');
 
 		return E('section', { 'class': 'zpon-card' }, [
 			E('div', { 'class': 'zpon-card-header' }, [

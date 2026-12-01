@@ -349,7 +349,7 @@ return view.extend({
 				E('div', { 'class': 'zpon-backup-tile' }, [
 					E('div', {}, [
 						E('div', { 'class': 'zpon-backup-title' }, _('BOSA Calibration MTD')),
-						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw optical calibration partition (SG350H GN25L95_datas or F7005MV3 usercfg/parameter tags).'))
+						E('div', { 'class': 'zpon-backup-desc' }, _('Dump raw optical calibration source (SG350H GN25L95_datas, F7005MV3 usercfg/parameter tags, or SK-D840N bundled rootfs GN28L95/GN28L97 LUTs).'))
 					]),
 					E('button', {
 						'class': 'zpon-btn',

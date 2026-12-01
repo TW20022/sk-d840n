@@ -289,6 +289,21 @@ dump_mtd_partition() {
 			[ -n "$dev" ] && break
 		done
 	fi
+	if [ "$kind" = "calib" ] && [ -z "$dev" ]; then
+		# SK-D840N (native241) has no GN25L95_datas/usercfg partition.  The
+		# OEM BOSA LUTs are bundled in the rootfs by zte-pon-tools; export
+		# them instead of silently falling back to the factory tag partition.
+		local calib_dir="/usr/share/zte-pon/calib"
+		if [ -d "$calib_dir" ]; then
+			rm -f "$out"
+			tar -czf "$out" -C "$calib_dir" GN28L95_datas GN28L97_datas 2>/dev/null \
+				|| fail "Failed to archive rootfs calibration data"
+			chmod 0600 "$out"
+			printf '{"ok":true,"path":"%s","device":"%s","partition":"%s"}\n' \
+				"$(json_escape "$out")" "$(json_escape "$calib_dir")" "rootfs-calib"
+			return 0
+		fi
+	fi
 	[ -n "$dev" ] && [ -r "$dev" ] || fail "MTD partition ($kind) not found"
 	rm -f "$out"
 	dd if="$dev" of="$out" bs=65536 2>/dev/null || fail "Failed reading $dev"
@@ -333,6 +348,51 @@ case "$cmd" in
 		acquire_mgr_lock
 		wait_for_driver || fail "/dev/zte-pon is not ready"
 		/usr/sbin/zte-ponctl recalibrate >/dev/null
+		printf '{"ok":true}\n'
+		;;
+	force-calibrate)
+		# Explicit operator override: re-program the BOSA LUT even on a
+		# non-blank module.  Used after restore-calib with a per-board dump.
+		acquire_mgr_lock
+		wait_for_driver || fail "/dev/zte-pon is not ready"
+		/usr/sbin/zte-pon-calibrate --force >/dev/null
+		printf '{"ok":true}\n'
+		;;
+	restore-calib)
+		# Import a per-board OEM calibration set (UX3361.ini and friends)
+		# from a tar.gz produced by a real factory EEPROM dump, or a single
+		# .ini file, into /etc/zte-pon/calib-oem.  This is the highest-
+		# priority source at boot (oem-partition), so the restored per-board
+		# LUT is used automatically on the next boot, and the generic rootfs
+		# LUT stays untouched as the fallback.
+		archive="${2:-}"
+		[ -n "$archive" ] && [ -f "$archive" ] || \
+			fail "usage: zte-pon-mgr restore-calib <tar.gz|UX3361.ini>"
+		calib_dir="/etc/zte-pon/calib-oem"
+		mkdir -p "$calib_dir" || fail "cannot create $calib_dir"
+		acquire_mgr_lock
+		case "$archive" in
+			*.tar.gz|*.tgz)
+				tar -xzf "$archive" -C "$calib_dir" 2>/dev/null || \
+					fail "Failed to extract calibration archive"
+				;;
+			*)
+				cp -f "$archive" "$calib_dir/UX3361.ini" || \
+					fail "Failed to install calibration ini"
+				;;
+		esac
+		chmod 0600 "$calib_dir"/* 2>/dev/null || true
+		release_mgr_lock
+		printf '{"ok":true,"dir":"%s","note":"per-board LUT restored; used automatically at next boot"}\n' \
+			"$(json_escape "$calib_dir")"
+		;;
+	clear-restored-calib)
+		# Remove a previously restored per-board LUT, reverting to the
+		# generic rootfs fallback on next boot.
+		calib_dir="/etc/zte-pon/calib-oem"
+		[ -d "$calib_dir" ] || { printf '{"ok":true,"note":"nothing to clear"}\n'; exit 0; }
+		rm -f "$calib_dir"/* 2>/dev/null || true
+		rmdir "$calib_dir" 2>/dev/null || true
 		printf '{"ok":true}\n'
 		;;
 	sync-factory)
@@ -407,7 +467,7 @@ case "$cmd" in
 		exec /usr/sbin/zte-ponctl l2br-json
 		;;
 	*)
-		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|factory|ddm|datapath|status}" >&2
+		echo "Usage: zte-pon-mgr {boot|apply|reinit|stop|register|calibrate|force-calibrate|restore-calib <file>|clear-restored-calib|sync-factory|backup-param|backup-calib|collect-debug|capture-omci|capture-omci-json|hw-regs|events|status-json|l2br|l2br-json|factory|ddm|datapath|status}" >&2
 		exit 1
 		;;
 esac
