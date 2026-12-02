@@ -224,6 +224,10 @@ return view.extend({
 		o.value('epon', _('1G-EPON (1.25G Symmetric)'));
 		o.value('10gepon_asym', _('10G-EPON Asymmetric (10G / 1G)'));
 		o.value('10gepon_sym', _('10G-EPON Symmetric (10G / 10G)'));
+		o.cfgvalue = function(section_id) {
+			var v = form.ListValue.prototype.cfgvalue.apply(this, arguments);
+			return (v === '10gepon' || v === 'xepon') ? '10gepon_asym' : v;
+		};
 		o.default = 'xgpon';
 		o.rmempty = false;
 
@@ -350,8 +354,9 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.taboption('advanced', form.ListValue, 'enh_sec_mode', _('Enhanced Security Handshake Mode'),
-			_('Auto handles both standard 16-byte ITU-T G.988 and 17-byte ZTE OLT formats.'));
+			_('Auto negotiates ITU-T G.988 AES-CMAC-128 (16-byte), Huawei MA5800 HMAC-SHA-256, and 17-byte ZTE OLT formats.'));
 		o.value('auto', _('Auto (Recommended)'));
+		o.value('itu-hmac-sha256', _('ITU-HMAC-SHA256 (Huawei MA5800 Compatible)'));
 		o.value('itu', _('Standard ITU-T G.988 (16-byte)'));
 		o.value('zte', _('ZTE OLT Compatibility (17-byte)'));
 		o.default = 'auto';

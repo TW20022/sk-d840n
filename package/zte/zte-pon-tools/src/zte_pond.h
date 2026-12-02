@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <syslog.h>
+#include <sys/types.h>
 #include <linux/zte_pon.h>
 
 #ifndef ZTE_PON_IOC_GET_DIAG_SNAP
@@ -95,6 +97,69 @@ struct zte_pon_l2br_status {
 #define ZTE_PON_IOC_GET_L2BR		_IOR(ZTE_PON_IOC_MAGIC, 0x08, struct zte_pon_l2br_status)
 #endif
 
+#ifndef ZTE_PON_IOC_GET_EPON_INFO
+#define ZTE_PON_EPON_INFO_VERSION	1U
+#define ZTE_PON_EPON_CTRL_F_FEC_TX	(1U << 0)
+#define ZTE_PON_EPON_CTRL_F_FEC_RX	(1U << 1)
+#define ZTE_PON_EPON_CTRL_F_SILENCE	(1U << 2)
+#define ZTE_PON_EPON_CTRL_F_WAN_EN	(1U << 3)
+
+struct zte_pon_epon_churning {
+	__u8  llid_idx;
+	__u8  key_idx;
+	__u8  key_len;
+	__u8  mode;
+	__u8  key[16];
+};
+
+struct zte_pon_epon_ctrl {
+	__u32 flags;
+	__u8  fec_tx;
+	__u8  fec_rx;
+	__u8  wan_en;
+	__u8  reserved;
+	__u32 silence_sec;
+};
+
+struct zte_pon_epon_info {
+	__u32 version;
+	__u8  pon_mode;
+	__u8  llid_idx;
+	__u8  registered;
+	__u8  ds_sync;
+	__u8  fec_rx_en;
+	__u8  fec_tx_en;
+	__u8  churning_active;
+	__u8  churning_key_idx;
+	__u16 assigned_llid;
+	__u16 reserved;
+	__u8  mac_addr[6];
+	__u8  pad[2];
+	__u32 mpcp_rx_disgate;
+	__u32 mpcp_rx_norgate;
+	__u32 mpcp_rx_register;
+	__u32 mpcp_tx_reg_req;
+	__u32 mpcp_tx_reg_ack;
+	__u32 mpcp_tx_report;
+	__u32 fec_ok_blocks;
+	__u32 fec_corr_cwds;
+	__u32 fec_uncorr_blks;
+	__u32 rx_crc32_errs;
+	__u32 rx_oam_cnt;
+	__u32 tx_oam_cnt;
+	__u32 mpcp_nack_cnt;
+	__u32 mpcp_dereg_cnt;
+	__u32 churning_keys_set;
+	__u32 reg_state_reg;
+	__u32 dn_sync_reg;
+	__u32 los_reg;
+};
+
+#define ZTE_PON_IOC_SET_EPON_CHURNING	_IOW(ZTE_PON_IOC_MAGIC, 0x09, struct zte_pon_epon_churning)
+#define ZTE_PON_IOC_SET_EPON_CTRL	_IOW(ZTE_PON_IOC_MAGIC, 0x0a, struct zte_pon_epon_ctrl)
+#define ZTE_PON_IOC_GET_EPON_INFO	_IOR(ZTE_PON_IOC_MAGIC, 0x0b, struct zte_pon_epon_info)
+#endif
+
 #define ZTE_POND_VERSION		"2.0.0"
 #define ZTE_PON_SOCK_PATH		"/var/run/zte-pond.sock"
 #define ZTE_PON_FACTORY_CACHE		"/tmp/zte-pon-factory"
@@ -171,9 +236,17 @@ int zte_find_mtd_dev(const char *part_name, char *dev_out, size_t dev_sz,
 		     char *idx_out, size_t idx_sz);
 
 enum zte_enh_row_mode {
-	ZTE_ENH_ROW_ZTE17	= 0, /* 17B OLT row + ITU 16B auto-fallback */
-	ZTE_ENH_ROW_ITU16	= 1, /* 16B OLT row + ZTE 17B auto-fallback */
-	ZTE_ENH_ROW_AUTO	= 2, /* Auto by OLT vendor (ZTEG -> 17B, HWTC/other -> 16B) */
+	ZTE_ENH_ROW_ZTE17		= 0, /* 17B OLT row + AES-CMAC-128 (ITU 16B auto-fallback) */
+	ZTE_ENH_ROW_ITU16		= 1, /* 16B OLT row + AES-CMAC-128 (ZTE 17B auto-fallback) */
+	ZTE_ENH_ROW_AUTO		= 2, /* Auto by OLT vendor + ME 332 Attr 1 crypto caps */
+	ZTE_ENH_ROW_ITU_HMAC_SHA256	= 3, /* ITU-T G.988 16B + HMAC-SHA-256 (Huawei MA5800) */
+};
+
+const char *zte_enh_mode_to_str(enum zte_enh_row_mode mode);
+
+enum zte_esc_crypto {
+	ZTE_ESC_CRYPTO_AES_CMAC_128	= 1, /* ITU-T G.988 §9.13.11 bit 1 (0x01) */
+	ZTE_ESC_CRYPTO_HMAC_SHA256	= 2, /* ITU-T G.988 §9.13.11 bit 2 (0x02) */
 };
 
 enum zte_enh_psk_src {
@@ -306,6 +379,9 @@ struct zte_pond_ctx {
 
 	int pon_fd;
 	int sock_fd;
+	dev_t sock_dev;
+	ino_t sock_ino;
+	uint64_t next_sock_check_ms;
 	int oam_fd;
 	int oam_ifindex;
 	uint8_t local_mac[6];
@@ -355,6 +431,7 @@ struct zte_pond_ctx {
 
 	/* ME 332 Enhanced Security Control */
 	enum zte_enh_row_mode esc_active_mode;
+	enum zte_esc_crypto esc_active_crypto;
 	uint8_t esc_auth_state; /* 1=init, 2=chal_ready, 3=success, 4=failed, 5=err */
 	bool esc_msk_active;
 	bool esc_pending_msk_push;
@@ -386,18 +463,31 @@ struct zte_pond_ctx {
 
 	/* EPON OAM state */
 	bool oam_remote_seen;
+	bool oam_remote_stable;
 	bool oam_discovery_complete;
 	bool oam_ctc_supported;
+	uint8_t oam_ctc_version;
 	uint8_t oam_olt_mac[6];
 	uint16_t oam_local_rev;
+	bool oam_churning_valid;
+	uint8_t oam_churning_last_req_idx;
+	uint8_t oam_churning_key_idx;
+	uint8_t oam_churning_key[9];
+	uint32_t oam_churning_cnt;
 	uint64_t next_oam_keepalive_ms;
 
-	/* Optional board-agnostic optical status LEDs (sysfs leds suffix :pon / :los) */
+	/* Optional board-agnostic optical status LEDs (sysfs :pon / :los / :net) */
 	char led_pon_dir[160];
 	char led_los_dir[160];
+	char led_net_dir[160];
 	int8_t led_pon_mode;
 	int8_t led_los_mode;
+	int8_t led_net_mode;
+	bool led_pon_uci_owned;
+	bool led_los_uci_owned;
+	bool led_net_uci_owned;
 	uint64_t next_led_poll_ms;
+	uint64_t next_led_own_check_ms;
 
 	/* Event ring */
 	struct zte_pond_event events[ZTE_MAX_EVENTS];
@@ -408,12 +498,18 @@ struct zte_pond_ctx {
 void zte_pond_log_event(struct zte_pond_ctx *ctx, const char *type,
 			const char *fmt, ...)
 	__attribute__((format(printf, 3, 4)));
+void zte_pond_log_event_prio(struct zte_pond_ctx *ctx, int prio,
+			     const char *type, const char *fmt, ...)
+	__attribute__((format(printf, 4, 5)));
 
-/* AES-128 & AES-CMAC (RFC 4493 / ITU-T G.988 9.13.11) */
+/* AES-128, AES-CMAC (RFC 4493) & HMAC-SHA-256 (RFC 2104 / ITU-T G.988 9.13.11) */
 void zte_aes128_encrypt(const uint8_t key[16], const uint8_t in[16],
 			uint8_t out[16]);
 void zte_aes128_cmac(const uint8_t key[16], const uint8_t *msg, size_t len,
 		     uint8_t mac[16]);
+void zte_sha256(const uint8_t *msg, size_t len, uint8_t digest[32]);
+void zte_hmac_sha256(const uint8_t *key, size_t key_len,
+		     const uint8_t *msg, size_t len, uint8_t mac[32]);
 
 /* OMCI MIB engine (omci_mib.c) */
 void zte_omci_mib_reset(struct zte_pond_ctx *ctx);

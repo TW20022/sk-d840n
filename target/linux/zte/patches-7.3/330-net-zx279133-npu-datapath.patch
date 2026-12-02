@@ -1743,7 +1743,7 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +EXPORT_SYMBOL_GPL(zx279133_idm_omci_xmit_ppu);
 --- /dev/null
 +++ b/drivers/net/ethernet/zte/zx279133-mac.c
-@@ -0,0 +1,1004 @@
+@@ -0,0 +1,887 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -1757,86 +1757,6 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +#include <linux/phylink.h>
 +
 +#include "zx279133.h"
-+
-+/*
-+ * SK-D840N LAN1 (2.5G jack) uses an external Realtek RTL8226B whose
-+ * host-side SerDes defaults to the 2.5G class.  When the copper peer is
-+ * 100M/1G the SoC-side XMAC is in the 1G SGMII class and the two disagree:
-+ * the base-X lane never carries code and rx_packets stays 0.  The vendor
-+ * sequence (rlt8226b.ko Rtl8226_serdes_* / docs/92) programs three C45
-+ * option registers to put the PHY back into the 1G class, then restarts
-+ * auto-negotiation so the class is re-latched.  These are per-board values
-+ * recovered from the board's own U-Boot, verified on hardware on 1号机.
-+ */
-+#define ZX279133_RTL8226_SERDES_DEVAD	0x1e
-+#define ZX279133_RTL8226_OPT_1		0x75f3
-+#define ZX279133_RTL8226_OPT_2		0x697a
-+#define ZX279133_RTL8226_OPT_3		0x6a04
-+#define ZX279133_RTL8226_MODE		0x7580
-+#define ZX279133_RTL8226_LINK		0x758d
-+#define ZX279133_RTL8226_LINK_CARRY	BIT(2)
-+#define ZX279133_RTL8226_MODE_MASK	0x3f
-+#define ZX279133_RTL8226_MODE_1G	0x02
-+#define ZX279133_RTL8226_AN_DEVAD	0x07
-+#define ZX279133_RTL8226_AN_CTRL	0x0000
-+#define ZX279133_RTL8226_AN_RESTART	BIT(9)
-+
-+/*
-+ * Force the RTL8226 host SerDes into the 1G class and re-latch AN.
-+ * Returns true when the lane is seen carrying code after the sequence.
-+ * Called on every sub-2.5G link-up, so a rate change or the PHY's own
-+ * 2.5G-class fallback is corrected the next time the link comes up.
-+ */
-+static bool zx279133_rtl8226_force_1g_class(struct phy_device *phy,
-+					    struct device *dev)
-+{
-+	static const u16 opts[][2] = {
-+		{ ZX279133_RTL8226_OPT_1, 0x0002 },
-+		{ ZX279133_RTL8226_OPT_2, 0x0000 },
-+		{ ZX279133_RTL8226_OPT_3, 0x0403 },
-+	};
-+	struct mii_bus *bus;
-+	int carry, mode, an;
-+	size_t i;
-+
-+	if (!phy || !phy->mdio.bus)
-+		return false;
-+	bus = phy->mdio.bus;
-+
-+	for (i = 0; i < ARRAY_SIZE(opts); i++)
-+		(void)mdiobus_c45_write(bus, phy->mdio.addr,
-+					ZX279133_RTL8226_SERDES_DEVAD,
-+					opts[i][0], opts[i][1]);
-+
-+	mode = mdiobus_c45_read(bus, phy->mdio.addr,
-+				ZX279133_RTL8226_SERDES_DEVAD,
-+				ZX279133_RTL8226_MODE);
-+	carry = mdiobus_c45_read(bus, phy->mdio.addr,
-+				 ZX279133_RTL8226_SERDES_DEVAD,
-+				 ZX279133_RTL8226_LINK);
-+
-+	/* Re-latch only when the class is wrong or the lane carries no code. */
-+	if (mode >= 0 && carry >= 0 &&
-+	    (mode & ZX279133_RTL8226_MODE_MASK) == ZX279133_RTL8226_MODE_1G &&
-+	    (carry & ZX279133_RTL8226_LINK_CARRY))
-+		return true;
-+
-+	/* Read-modify-write: writing only BIT(9) powers the PHY off. */
-+	an = mdiobus_c45_read(bus, phy->mdio.addr,
-+			      ZX279133_RTL8226_AN_DEVAD,
-+			      ZX279133_RTL8226_AN_CTRL);
-+	if (an >= 0)
-+		(void)mdiobus_c45_write(bus, phy->mdio.addr,
-+					ZX279133_RTL8226_AN_DEVAD,
-+					ZX279133_RTL8226_AN_CTRL,
-+					(u16)(an | ZX279133_RTL8226_AN_RESTART));
-+
-+	if (dev)
-+		dev_info(dev,
-+			 "RTL8226 LAN1: forced SerDes 1G class (mode %#x, lane %#x), restarted AN\n",
-+			 mode < 0 ? 0xffff : mode, carry < 0 ? 0xffff : carry);
-+	return false;
-+}
 +
 +static inline u32 zx279133_xmac_base(struct zx279133_eth *eth)
 +{
@@ -2512,55 +2432,18 @@ Subject: [PATCH] net: zte: add ZX279133 NPPT IDM DMA, XMAC/SMAC, TM and DT multi
 +			goto out_unlock;
 +		}
 +	} else {
-+		/*
-+		 * SK-D840N LAN1: the RTL8226 sits behind a 2.5G-capable lane,
-+		 * but a 100M/1G peer must still work.  A sub-2.5G copper rate
-+		 * cannot be carried by the 2500BASE-X PCS image, so switch the
-+		 * SerDes lane to SGMII and take the normal SGMII XMAC path.
-+		 * This is the 7.3 equivalent of the 6.18 "give the 2.5G jack a
-+		 * real 100M SGMII lane branch" fix (bca3a05 + da2cfb7): the
-+		 * SerDes is reprogrammed, XMAC gets speed_code 4 for 100M, and
-+		 * the full 2.5G path is preserved for a 2.5G peer.
-+		 */
 +		if (speed != SPEED_2500) {
-+			if (speed != SPEED_10 && speed != SPEED_100 &&
-+			    speed != SPEED_1000) {
-+				dev_info(eth->dev,
-+					 "unsupported 2500BASE-X link speed %d, XMAC not enabled\n",
-+					 speed);
-+				goto out_unlock;
-+			}
 +			dev_info(eth->dev,
-+				 "2.5G lane at %d Mbps: switching SerDes to SGMII\n",
++				 "unsupported 2500BASE-X link speed %d, XMAC not enabled\n",
 +				 speed);
-+			/* Put the RTL8226 host SerDes into the 1G class first,
-+			 * otherwise the far end keeps advertising 2.5G and the
-+			 * SGMII lane never carries code (rx_packets stays 0).
-+			 */
-+			(void)zx279133_rtl8226_force_1g_class(phy, eth->dev);
-+			ret = zx279133_mac_prepare(config, mode,
-+						   PHY_INTERFACE_MODE_SGMII);
-+			if (ret) {
-+				dev_err(eth->dev,
-+					"failed to switch 2.5G lane to SGMII: %d\n", ret);
-+				goto out_unlock;
-+			}
-+			ret = zx279133_xmac_sgmii_init(eth, speed, duplex,
-+						       phylink_autoneg_inband(mode) ||
-+						       !(phy && phy->drv &&
-+							 phy->drv->config_inband));
-+			if (ret) {
-+				dev_err(eth->dev,
-+					"SGMII XMAC initialization failed: %d\n", ret);
-+				goto out_unlock;
-+			}
-+		} else {
-+			ret = zx279133_xmac_2500basex_init(eth);
-+			if (ret) {
-+				dev_err(eth->dev,
-+					"2.5GBASE-X XMAC initialization failed: %d\n", ret);
-+				goto out_unlock;
-+			}
++			goto out_unlock;
++		}
++
++		ret = zx279133_xmac_2500basex_init(eth);
++		if (ret) {
++			dev_err(eth->dev,
++				"2.5GBASE-X XMAC initialization failed: %d\n", ret);
++			goto out_unlock;
 +		}
 +	}
 +

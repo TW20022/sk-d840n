@@ -213,7 +213,8 @@ static const struct me_spec g_me_specs[] = {
 	    A_RW_REQ(5,1,16), A_RW_REQ(6,1,17), A_RW_REQ(7,1,18), A_RO_REQ(8,1,19), A_END } },
 	{ 281, ORIGIN_OLT, ACTS_OLT_TBL,
 	  { A_RW_REQ(1,2,0), A_RW_REQ(2,1,2), A_RW_REQ(3,2,3), A_RW_REQ(4,2,5),
-	    A_RO(5,1), A_RO(6,1), A_RW_REQ(7,2,7), A_RW_OPT(8,1,9), A_TBL_RW(9,12), A_END } },
+	    A_RO(5,1), A_RO(6,1), A_RW_REQ(7,2,7), A_RW_OPT(8,1,9),
+	    A_TBL_RW(9,12), A_TBL_RW(10,24), A_END } },
 	{ 287, ORIGIN_ONU, ACTS_GET | ACT_BIT(OMCI_ACT_GET_NEXT),
 	  { A_TBL_RO(1,2), A_TBL_RO(2,1), A_END } },
 	{ 290, ORIGIN_ONU, ACTS_ONU_RW,
@@ -225,14 +226,15 @@ static const struct me_spec g_me_specs[] = {
 	{ 309, ORIGIN_OLT, ACTS_OLT_TBL,
 	  { A_RW_REQ(1,1,0), A_RW_REQ(2,1,1), A_RW_REQ(3,1,2), A_RW_REQ(4,2,3),
 	    A_RW_REQ(5,1,5), A_RW_REQ(6,4,6), A_TBL_RW(7,24), A_TBL_RW(8,24),
-	    A_TBL_RO(9,1), A_RW_OPT(10,1,10), A_RW_OPT(11,4,11), A_RW_OPT(12,4,15),
+	    A_TBL_RO(9,10), A_RW_OPT(10,1,10), A_RW_OPT(11,4,11), A_RW_OPT(12,4,15),
 	    A_RW_OPT(13,4,19), A_RW(14,4), A_RW(15,1), A_RW_OPT(16,3,23), A_END } },
-	{ 310, ORIGIN_OLT, ACTS_OLT_RW,
+	{ 310, ORIGIN_OLT, ACTS_OLT_TBL,
 	  { A_RW_REQ(1,1,0), A_RW_REQ(2,2,1), A_RW_OPT(3,2,3),
-	    A_RW_OPT(4,4,5), A_RW_OPT(5,1,9), A_END } },
+	    A_RW_OPT(4,4,5), A_RW_OPT(5,1,9), A_TBL_RW(6,20),
+	    A_TBL_RW(7,22), A_END } },
 	{ 311, ORIGIN_OLT, ACTS_OLT_RW | ACT_BIT(OMCI_ACT_GET_NEXT),
 	  { A_RW_REQ(1,1,0), A_RO(2,4), A_RO(3,4), A_RO(4,4),
-	    A_TBL_RO(5,1), A_TBL_RO(6,1), A_END } },
+	    A_TBL_RO(5,24), A_TBL_RO(6,58), A_END } },
 	{ 312, ORIGIN_OLT, ACTS_PM,
 	  { A_RO(1,1), A_RW_REQ(2,2,0), A_RO_RT(3,4), A_RO_RT(4,4),
 	    A_RO_RT(5,4), A_RO_RT(6,4), A_RO_RT(7,2), A_END } },
@@ -334,8 +336,9 @@ static int16_t alloc_table_slot(struct zte_pond_ctx *ctx)
 			return (int16_t)i;
 		}
 	}
-	zte_pond_log_event(ctx, "omci", "WARNING: table pool full (%u slots)",
-			   (unsigned int)ZTE_MAX_TABLE_SLOTS);
+	zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+				"WARNING: table pool full (%u slots)",
+				(unsigned int)ZTE_MAX_TABLE_SLOTS);
 	return -1;
 }
 
@@ -496,11 +499,11 @@ static struct zte_omci_me *mib_instantiate(struct zte_pond_ctx *ctx,
 	}
 	if (!e) {
 		if (ctx->mib_count >= ZTE_MAX_MIBS) {
-			zte_pond_log_event(ctx, "omci",
-					   "WARNING: MIB pool full (%u), failed ME %u.%u",
-					   (unsigned int)ZTE_MAX_MIBS,
-					   (unsigned int)spec->class_id,
-					   (unsigned int)entity_id);
+			zte_pond_log_event_prio(ctx, LOG_WARNING, "omci",
+						"WARNING: MIB pool full (%u), failed ME %u.%u",
+						(unsigned int)ZTE_MAX_MIBS,
+						(unsigned int)spec->class_id,
+						(unsigned int)entity_id);
 			return NULL;
 		}
 		e = &ctx->mibs[ctx->mib_count++];
@@ -862,19 +865,22 @@ static bool me332_compute_auth_result(const uint8_t psk[16],
 				      const struct zte_omci_table *olt_tbl,
 				      const struct zte_omci_table *onu_tbl,
 				      enum zte_enh_row_mode mode,
+				      enum zte_esc_crypto crypto,
 				      const uint8_t trailer8[8],
 				      bool olt_first,
-				      uint8_t out_mac[16])
+				      uint8_t out_mac[32],
+				      size_t *out_len)
 {
 	uint8_t msg[1 + ZTE_MAX_TABLE_ROWS * 17 + ZTE_MAX_TABLE_ROWS * 16 + 8];
 	size_t off = 0, i;
 
-	if (!olt_tbl || !onu_tbl || olt_tbl->row_count == 0U ||
-	    olt_tbl->row_count != onu_tbl->row_count ||
-	    olt_tbl->row_count > ZTE_MAX_TABLE_ROWS)
+	if (!olt_tbl || !onu_tbl ||
+	    olt_tbl->row_count == 0U || onu_tbl->row_count == 0U ||
+	    olt_tbl->row_count > ZTE_MAX_TABLE_ROWS ||
+	    onu_tbl->row_count > ZTE_MAX_TABLE_ROWS)
 		return false;
 
-	msg[off++] = 0x01U; /* Selected crypto = AES-CMAC-128 */
+	msg[off++] = (crypto == ZTE_ESC_CRYPTO_HMAC_SHA256) ? 0x02U : 0x01U;
 	if (olt_first) {
 		for (i = 0; i < olt_tbl->row_count; i++) {
 			if (olt_tbl->rows[i].data_len != 17U)
@@ -915,7 +921,16 @@ static bool me332_compute_auth_result(const uint8_t psk[16],
 
 	memcpy(msg + off, trailer8, 8U);
 	off += 8U;
-	zte_aes128_cmac(psk, msg, off, out_mac);
+	if (crypto == ZTE_ESC_CRYPTO_HMAC_SHA256) {
+		zte_hmac_sha256(psk, 16U, msg, off, out_mac);
+		if (out_len)
+			*out_len = 32U;
+	} else {
+		zte_aes128_cmac(psk, msg, off, out_mac);
+		memset(out_mac + 16U, 0, 16U);
+		if (out_len)
+			*out_len = 16U;
+	}
 	zte_secure_zero(msg, off);
 	return true;
 }
@@ -924,18 +939,24 @@ static bool me332_compute_msk_and_name(const uint8_t psk[16],
 				       const struct zte_omci_table *olt_tbl,
 				       const struct zte_omci_table *onu_tbl,
 				       enum zte_enh_row_mode mode,
+				       enum zte_esc_crypto crypto,
 				       uint8_t out_msk[16],
 				       uint8_t out_name[16])
 {
 	uint8_t msg[ZTE_MAX_TABLE_ROWS * 17 + ZTE_MAX_TABLE_ROWS * 16 + 16];
+	uint8_t digest32[32];
 	size_t off = 0, i;
 
-	if (!olt_tbl || !onu_tbl || olt_tbl->row_count == 0U ||
-	    olt_tbl->row_count != onu_tbl->row_count ||
-	    olt_tbl->row_count > ZTE_MAX_TABLE_ROWS)
+	if (!olt_tbl || !onu_tbl ||
+	    olt_tbl->row_count == 0U || onu_tbl->row_count == 0U ||
+	    olt_tbl->row_count > ZTE_MAX_TABLE_ROWS ||
+	    onu_tbl->row_count > ZTE_MAX_TABLE_ROWS)
 		return false;
 
+	/* ITU-T G.987.3 §15.3.2 / G.988 §9.13.11: MSK = PRF(PSK, OLT_chal || ONU_chal)[0..15] */
 	for (i = 0; i < olt_tbl->row_count; i++) {
+		if (olt_tbl->rows[i].data_len != 17U)
+			return false;
 		if (mode == ZTE_ENH_ROW_ZTE17) {
 			memcpy(msg + off, olt_tbl->rows[i].data, 17U);
 			off += 17U;
@@ -945,48 +966,122 @@ static bool me332_compute_msk_and_name(const uint8_t psk[16],
 		}
 	}
 	for (i = 0; i < onu_tbl->row_count; i++) {
+		if (onu_tbl->rows[i].data_len != 16U)
+			return false;
 		memcpy(msg + off, onu_tbl->rows[i].data, 16U);
 		off += 16U;
 	}
-	zte_aes128_cmac(psk, msg, off, out_msk);
+	if (crypto == ZTE_ESC_CRYPTO_HMAC_SHA256) {
+		zte_hmac_sha256(psk, 16U, msg, off, digest32);
+		memcpy(out_msk, digest32, 16U);
+	} else {
+		zte_aes128_cmac(psk, msg, off, out_msk);
+	}
 
+	/*
+	 * ITU-T G.988 §9.13.11 & OEM gpon_omci (0x3e5a0):
+	 * MasterSessionKeyName = PRF(PSK, ONU_chal || OLT_chal || 0x31415926...)[0..15]
+	 */
 	off = 0;
-	if (mode == ZTE_ENH_ROW_ZTE17) {
-		for (i = 0; i < onu_tbl->row_count; i++) {
-			memcpy(msg + off, onu_tbl->rows[i].data, 16U);
-			off += 16U;
-		}
-		for (i = 0; i < olt_tbl->row_count; i++) {
+	for (i = 0; i < onu_tbl->row_count; i++) {
+		memcpy(msg + off, onu_tbl->rows[i].data, 16U);
+		off += 16U;
+	}
+	for (i = 0; i < olt_tbl->row_count; i++) {
+		if (mode == ZTE_ENH_ROW_ZTE17) {
 			memcpy(msg + off, olt_tbl->rows[i].data, 17U);
 			off += 17U;
-		}
-	} else {
-		for (i = 0; i < olt_tbl->row_count; i++) {
+		} else {
 			memcpy(msg + off, olt_tbl->rows[i].data + 1U, 16U);
-			off += 16U;
-		}
-		for (i = 0; i < onu_tbl->row_count; i++) {
-			memcpy(msg + off, onu_tbl->rows[i].data, 16U);
 			off += 16U;
 		}
 	}
 	memcpy(msg + off, g_msk_name_peer_id, 16U);
 	off += 16U;
-	zte_aes128_cmac(psk, msg, off, out_name);
+	if (crypto == ZTE_ESC_CRYPTO_HMAC_SHA256) {
+		zte_hmac_sha256(psk, 16U, msg, off, digest32);
+		memcpy(out_name, digest32, 16U);
+		zte_secure_zero(digest32, sizeof(digest32));
+	} else {
+		zte_aes128_cmac(psk, msg, off, out_name);
+	}
 	zte_secure_zero(msg, off);
 	return true;
 }
 
-static enum zte_enh_row_mode me332_resolve_row_mode(const struct zte_pond_ctx *ctx)
+static uint8_t me332_olt_crypto_caps(const struct zte_omci_me *esc)
 {
-	if (ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ITU16)
-		return ZTE_ENH_ROW_ITU16;
-	if (ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ZTE17)
-		return ZTE_ENH_ROW_ZTE17;
-	/* AUTO: ZTEG OLT uses 17B row prefix; Huawei HWTC & standard OLTs use ITU-T 16B */
-	if (strncasecmp(ctx->olt_vendor_id, "ZTEG", 4) == 0)
-		return ZTE_ENH_ROW_ZTE17;
-	return ZTE_ENH_ROW_ITU16;
+	uint8_t cap, b0;
+
+	if (!esc || !esc->attrs[1].present)
+		return 0U;
+	/*
+	 * ITU-T G.988 §9.13.11 & OEM gpon_omci (0x3ec1c):
+	 * 16-byte big-endian capability bitmap in val[15]:
+	 *   bit 1 (0x01) = AES-CMAC-128
+	 *   bit 2 (0x02) = HMAC-SHA-256
+	 *   bit 3 (0x04) = HMAC-SHA-512
+	 */
+	cap = esc->attrs[1].val[15];
+	if (cap != 0U)
+		return cap;
+	b0 = esc->attrs[1].val[0];
+	if ((b0 & 0x07U) != 0U)
+		return b0 & 0x07U;
+	if ((b0 & 0xe0U) != 0U) {
+		if (b0 & 0x80U)
+			cap |= 0x01U;
+		if (b0 & 0x40U)
+			cap |= 0x02U;
+		if (b0 & 0x20U)
+			cap |= 0x04U;
+	}
+	return cap;
+}
+
+static void me332_resolve_mode_and_crypto(const struct zte_pond_ctx *ctx,
+					  const struct zte_omci_me *esc,
+					  enum zte_enh_row_mode *out_mode,
+					  enum zte_esc_crypto *out_crypto)
+{
+	uint8_t cap = me332_olt_crypto_caps(esc);
+
+	if (ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ITU_HMAC_SHA256) {
+		*out_mode = ZTE_ENH_ROW_ITU_HMAC_SHA256;
+		*out_crypto = ZTE_ESC_CRYPTO_HMAC_SHA256;
+		return;
+	}
+	if (ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ITU16) {
+		*out_mode = ZTE_ENH_ROW_ITU16;
+		*out_crypto = ZTE_ESC_CRYPTO_AES_CMAC_128;
+		return;
+	}
+	if (ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ZTE17) {
+		*out_mode = ZTE_ENH_ROW_ZTE17;
+		*out_crypto = ZTE_ESC_CRYPTO_AES_CMAC_128;
+		return;
+	}
+
+	/*
+	 * AUTO negotiation:
+	 *  - Huawei MA5800 (HWTC) advertising HMAC-SHA-256 (0x02), or any OLT
+	 *    advertising HMAC-SHA-256 without AES-CMAC-128 -> ITU-HMAC-SHA256
+	 *  - ZTE OLT (ZTEG) -> 17B row prefix + AES-CMAC-128
+	 *  - Standard ITU-T OLT -> 16B row + AES-CMAC-128
+	 */
+	if ((cap & 0x02U) != 0U &&
+	    ((cap & 0x01U) == 0U || strncasecmp(ctx->olt_vendor_id, "HWTC", 4) == 0)) {
+		*out_mode = ZTE_ENH_ROW_ITU_HMAC_SHA256;
+		*out_crypto = ZTE_ESC_CRYPTO_HMAC_SHA256;
+		return;
+	}
+	if (strncasecmp(ctx->olt_vendor_id, "ZTEG", 4) == 0) {
+		*out_mode = ZTE_ENH_ROW_ZTE17;
+		*out_crypto = ZTE_ESC_CRYPTO_AES_CMAC_128;
+		return;
+	}
+	*out_mode = ZTE_ENH_ROW_ITU16;
+	*out_crypto = ZTE_ESC_CRYPTO_AES_CMAC_128;
 }
 
 static bool me332_run_step1(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
@@ -994,9 +1089,10 @@ static bool me332_run_step1(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	const struct zte_omci_table *olt_tbl = zte_omci_get_table(ctx, esc, 2);
 	struct zte_omci_table *onu_tbl = ensure_attr_table(ctx, &esc->attrs[5]);
 	struct zte_omci_table *res_tbl = ensure_attr_table(ctx, &esc->attrs[6]);
-	uint8_t psk[16], zero8[8] = { 0 }, auth_res[16], avc_len_be[4];
+	struct zte_omci_table *olt_res = ensure_attr_table(ctx, &esc->attrs[7]);
+	uint8_t psk[16], zero8[8] = { 0 }, auth_res[32], avc_len_be[4];
 	uint8_t state_val, key1;
-	size_t i, n;
+	size_t i, n, res_len = 16U;
 	bool ok;
 
 	if (!olt_tbl || !onu_tbl || !res_tbl || olt_tbl->row_count == 0U) {
@@ -1006,6 +1102,8 @@ static bool me332_run_step1(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 		mib_queue_avc(ctx, 332, 0, attr_bit(9), &state_val, 1U);
 		return false;
 	}
+	if (olt_res)
+		olt_res->row_count = 0;
 
 	n = olt_tbl->row_count;
 	for (i = 0; i < n; i++) {
@@ -1038,84 +1136,151 @@ static bool me332_run_step1(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	}
 
 	derive_active_psk(&ctx->cfg, psk);
-	ctx->esc_active_mode = me332_resolve_row_mode(ctx);
+	me332_resolve_mode_and_crypto(ctx, esc, &ctx->esc_active_mode,
+				      &ctx->esc_active_crypto);
 	ok = me332_compute_auth_result(psk, olt_tbl, onu_tbl,
-				       ctx->esc_active_mode, zero8,
-				       true, auth_res);
+				       ctx->esc_active_mode,
+				       ctx->esc_active_crypto,
+				       zero8, true, auth_res, &res_len);
 	zte_secure_zero(psk, sizeof(psk));
 	if (!ok)
 		return false;
 
 	res_tbl->row_count = 0;
 	key1 = 1U;
-	tbl_insert_sorted(res_tbl, &key1, 1U, auth_res, 16U);
+	tbl_insert_sorted(res_tbl, &key1, 1U, &auth_res[0], 16U);
+	if (res_len == 32U) {
+		key1 = 2U;
+		tbl_insert_sorted(res_tbl, &key1, 1U, &auth_res[16], 16U);
+	}
 	zte_secure_zero(auth_res, sizeof(auth_res));
 
-	set_u8(esc, 4, 1U);
+	set_u8(esc, 4, (uint8_t)ctx->esc_active_crypto);
 	state_val = 2U;
 	set_u8(esc, 9, state_val);
 	ctx->esc_auth_state = state_val;
 
 	put_be32(avc_len_be, (uint32_t)(n * 16U));
 	mib_queue_avc(ctx, 332, 0, attr_bit(5), avc_len_be, 4U);
-	put_be32(avc_len_be, 16U);
+	put_be32(avc_len_be, (uint32_t)res_len);
 	mib_queue_avc(ctx, 332, 0, attr_bit(6), avc_len_be, 4U);
 	mib_queue_avc(ctx, 332, 0, attr_bit(9), &state_val, 1U);
-	zte_pond_log_event(ctx, "me332",
-			   "Step 1 challenge response ready (%u row(s), mode=%s, olt=%s)",
-			   (unsigned int)n,
-			   ctx->esc_active_mode == ZTE_ENH_ROW_ITU16 ? "itu16" : "zte17",
-			   ctx->olt_vendor_id[0] ? ctx->olt_vendor_id : "unknown");
+	if (ctx->esc_active_crypto == ZTE_ESC_CRYPTO_HMAC_SHA256)
+		zte_pond_log_event(ctx, "me332",
+				   "Step1 challenge response ready(ITU-HMAC) (%u row(s), olt=%s)",
+				   (unsigned int)n,
+				   ctx->olt_vendor_id[0] ? ctx->olt_vendor_id : "unknown");
+	else
+		zte_pond_log_event(ctx, "me332",
+				   "Step 1 challenge response ready (%u row(s), mode=%s, olt=%s)",
+				   (unsigned int)n,
+				   ctx->esc_active_mode == ZTE_ENH_ROW_ITU16 ? "itu16" : "zte17",
+				   ctx->olt_vendor_id[0] ? ctx->olt_vendor_id : "unknown");
 	return true;
 }
 
 static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 {
+	struct esc_cand {
+		enum zte_enh_row_mode mode;
+		enum zte_esc_crypto crypto;
+		size_t cmp_len;
+	} cands[4];
 	const struct zte_omci_table *olt_tbl = zte_omci_get_table(ctx, esc, 2);
 	const struct zte_omci_table *onu_tbl = zte_omci_get_table(ctx, esc, 5);
 	const struct zte_omci_table *olt_res = zte_omci_get_table(ctx, esc, 7);
 	uint8_t psk_cfg[16], psk_zero[16] = { 0 };
-	uint8_t exp_mac[16], msk[16], msk_name[16], matched_psk[16] = { 0 };
-	enum zte_enh_row_mode modes[2];
+	uint8_t rx_mac[32] = { 0 }, exp_mac[32] = { 0 };
+	uint8_t msk[16], msk_name[16], matched_psk[16] = { 0 };
 	const uint8_t *psks[2];
-	const uint8_t *rx_mac;
 	enum zte_enh_row_mode matched_mode = ctx->esc_active_mode;
+	enum zte_esc_crypto matched_crypto = ctx->esc_active_crypto;
+	size_t ncand = 0, rx_len, r, ci, pi;
 	bool matched = false, ok;
-	size_t mi, pi;
 	uint8_t st;
 
-	if (!olt_tbl || !onu_tbl || !olt_res || olt_res->row_count == 0U ||
-	    olt_res->rows[0].data_len != 17U) {
+	if (!olt_tbl || !onu_tbl || !olt_res || olt_res->row_count == 0U) {
 		st = 4U;
 		set_u8(esc, 9, st);
 		ctx->esc_auth_state = st;
 		mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
 		return true;
 	}
+	for (r = 0; r < olt_res->row_count; r++) {
+		if (olt_res->rows[r].data_len != 17U ||
+		    olt_res->rows[r].data[0] != (uint8_t)(r + 1U)) {
+			st = 4U;
+			set_u8(esc, 9, st);
+			ctx->esc_auth_state = st;
+			mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
+			return true;
+		}
+	}
 
-	rx_mac = &olt_res->rows[0].data[1];
+	if (olt_res->row_count >= 2U) {
+		memcpy(&rx_mac[0], &olt_res->rows[0].data[1], 16U);
+		memcpy(&rx_mac[16], &olt_res->rows[1].data[1], 16U);
+		rx_len = 32U;
+		cands[ncand++] = (struct esc_cand){
+			ZTE_ENH_ROW_ITU_HMAC_SHA256, ZTE_ESC_CRYPTO_HMAC_SHA256, 32U
+		};
+		cands[ncand++] = (struct esc_cand){
+			ZTE_ENH_ROW_ZTE17, ZTE_ESC_CRYPTO_HMAC_SHA256, 32U
+		};
+	} else {
+		enum zte_enh_row_mode pri_cmac =
+			(ctx->esc_active_mode == ZTE_ENH_ROW_ZTE17) ?
+			ZTE_ENH_ROW_ZTE17 : ZTE_ENH_ROW_ITU16;
+		enum zte_enh_row_mode alt_cmac =
+			(pri_cmac == ZTE_ENH_ROW_ZTE17) ?
+			ZTE_ENH_ROW_ITU16 : ZTE_ENH_ROW_ZTE17;
+
+		memcpy(&rx_mac[0], &olt_res->rows[0].data[1], 16U);
+		rx_len = 16U;
+		if (ctx->esc_active_crypto == ZTE_ESC_CRYPTO_HMAC_SHA256) {
+			cands[ncand++] = (struct esc_cand){
+				ZTE_ENH_ROW_ITU_HMAC_SHA256, ZTE_ESC_CRYPTO_HMAC_SHA256, 16U
+			};
+			cands[ncand++] = (struct esc_cand){
+				pri_cmac, ZTE_ESC_CRYPTO_AES_CMAC_128, 16U
+			};
+			cands[ncand++] = (struct esc_cand){
+				alt_cmac, ZTE_ESC_CRYPTO_AES_CMAC_128, 16U
+			};
+		} else {
+			cands[ncand++] = (struct esc_cand){
+				pri_cmac, ZTE_ESC_CRYPTO_AES_CMAC_128, 16U
+			};
+			cands[ncand++] = (struct esc_cand){
+				alt_cmac, ZTE_ESC_CRYPTO_AES_CMAC_128, 16U
+			};
+			cands[ncand++] = (struct esc_cand){
+				ZTE_ENH_ROW_ITU_HMAC_SHA256, ZTE_ESC_CRYPTO_HMAC_SHA256, 16U
+			};
+		}
+	}
+
 	derive_active_psk(&ctx->cfg, psk_cfg);
-
-	modes[0] = ctx->esc_active_mode;
-	modes[1] = (ctx->esc_active_mode == ZTE_ENH_ROW_ZTE17) ?
-		   ZTE_ENH_ROW_ITU16 : ZTE_ENH_ROW_ZTE17;
 	psks[0] = psk_cfg;
 	psks[1] = psk_zero;
 
 	for (pi = 0; pi < 2U && !matched; pi++) {
-		for (mi = 0; mi < 2U && !matched; mi++) {
+		for (ci = 0; ci < ncand && !matched; ci++) {
 			if (me332_compute_auth_result(psks[pi], olt_tbl, onu_tbl,
-						      modes[mi], ctx->cfg.sn_bytes,
-						      false, exp_mac) &&
-			    memcmp(rx_mac, exp_mac, 16U) == 0) {
+						      cands[ci].mode, cands[ci].crypto,
+						      ctx->cfg.sn_bytes, false,
+						      exp_mac, NULL) &&
+			    memcmp(rx_mac, exp_mac, cands[ci].cmp_len) == 0) {
 				matched = true;
-				matched_mode = modes[mi];
+				matched_mode = cands[ci].mode;
+				matched_crypto = cands[ci].crypto;
 				memcpy(matched_psk, psks[pi], 16U);
 			}
 		}
 	}
 
 	zte_secure_zero(psk_cfg, sizeof(psk_cfg));
+	zte_secure_zero(rx_mac, rx_len);
 	zte_secure_zero(exp_mac, sizeof(exp_mac));
 
 	if (!matched) {
@@ -1123,12 +1288,14 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 		set_u8(esc, 9, st);
 		ctx->esc_auth_state = st;
 		mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
-		zte_pond_log_event(ctx, "me332", "Step 2 OLT mutual auth mismatch (state=4)");
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "me332",
+					"Step 2 OLT mutual auth mismatch (state=4)");
 		return true;
 	}
 
 	ok = me332_compute_msk_and_name(matched_psk, olt_tbl, onu_tbl,
-					matched_mode, msk, msk_name);
+					matched_mode, matched_crypto,
+					msk, msk_name);
 	zte_secure_zero(matched_psk, sizeof(matched_psk));
 	if (!ok)
 		return false;
@@ -1139,6 +1306,8 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 	ctx->esc_pending_msk_push = true;
 	ctx->esc_msk_active = true;
 	ctx->esc_active_mode = matched_mode;
+	ctx->esc_active_crypto = matched_crypto;
+	set_u8(esc, 4, (uint8_t)matched_crypto);
 
 	st = 3U;
 	set_u8(esc, 9, st);
@@ -1146,8 +1315,10 @@ static bool me332_run_step2(struct zte_pond_ctx *ctx, struct zte_omci_me *esc)
 
 	mib_queue_avc(ctx, 332, 0, attr_bit(10), msk_name, 16U);
 	mib_queue_avc(ctx, 332, 0, attr_bit(9), &st, 1U);
-	zte_pond_log_event(ctx, "me332", "Step 2 mutual auth OK (%s), MSK derived",
-			   matched_mode == ZTE_ENH_ROW_ZTE17 ? "ZTE-17B" : "ITU-16B");
+	zte_pond_log_event_prio(ctx, LOG_NOTICE, "me332",
+				"Step2 mutual auth OK, MSK derived (%s)",
+				matched_crypto == ZTE_ESC_CRYPTO_HMAC_SHA256 ? "ITU-HMAC-SHA256" :
+				(matched_mode == ZTE_ENH_ROW_ZTE17 ? "ZTE-17B" : "ITU-16B"));
 
 	zte_secure_zero(msk, sizeof(msk));
 	zte_secure_zero(msk_name, sizeof(msk_name));
@@ -1171,6 +1342,10 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	ctx->avc_count = 0;
 	ctx->test_res_head = 0;
 	ctx->test_res_count = 0;
+	ctx->esc_active_mode = ctx->cfg.enh_row_mode;
+	ctx->esc_active_crypto =
+		(ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ITU_HMAC_SHA256) ?
+		ZTE_ESC_CRYPTO_HMAC_SHA256 : ZTE_ESC_CRYPTO_AES_CMAC_128;
 	ctx->esc_auth_state = 1U;
 	ctx->esc_msk_active = false;
 	ctx->esc_pending_msk_push = false;
@@ -1325,7 +1500,7 @@ void zte_omci_mib_reset(struct zte_pond_ctx *ctx)
 	/* ME 332: Enhanced Security Control */
 	if (ctx->cfg.enh_sec_enable) {
 		e = mib_instantiate(ctx, find_me_spec(332), 0U, false);
-		set_u8(e, 4, 1U);
+		set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
 		set_u8(e, 9, 1U);
 		memset(e->attrs[10].val, 0xff, 16U);
 		ensure_attr_table(ctx, &e->attrs[2]);
@@ -1417,11 +1592,17 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 			memcpy(ctx->mibs[i].attrs[10].val, ctx->local_mac, 6U);
 	}
 
+	if (ctx->esc_auth_state <= 1U) {
+		ctx->esc_active_mode = ctx->cfg.enh_row_mode;
+		ctx->esc_active_crypto =
+			(ctx->cfg.enh_row_mode == ZTE_ENH_ROW_ITU_HMAC_SHA256) ?
+			ZTE_ESC_CRYPTO_HMAC_SHA256 : ZTE_ESC_CRYPTO_AES_CMAC_128;
+	}
 	e = mib_find(ctx, 332, 0U);
 	if (ctx->cfg.enh_sec_enable && !e) {
 		e = mib_instantiate(ctx, find_me_spec(332), 0U, false);
 		if (e) {
-			set_u8(e, 4, 1U);
+			set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
 			set_u8(e, 9, 1U);
 			memset(e->attrs[10].val, 0xff, 16U);
 			ensure_attr_table(ctx, &e->attrs[2]);
@@ -1429,6 +1610,8 @@ void zte_omci_refresh_identity(struct zte_pond_ctx *ctx)
 			ensure_attr_table(ctx, &e->attrs[6]);
 			ensure_attr_table(ctx, &e->attrs[7]);
 		}
+	} else if (ctx->cfg.enh_sec_enable && e && ctx->esc_auth_state <= 1U) {
+		set_u8(e, 4, (uint8_t)ctx->esc_active_crypto);
 	} else if (!ctx->cfg.enh_sec_enable && e) {
 		e->used = false;
 	}
@@ -1556,7 +1739,7 @@ static void apply_table_row_write(struct zte_pond_ctx *ctx,
 			if (v[0] == 0U) {
 				t->row_count = 0;
 			} else {
-				if (idx == 2U && v[0] == 1U)
+				if ((idx == 2U || idx == 7U) && v[0] == 1U)
 					t->row_count = 0;
 				tbl_insert_sorted(t, &v[0], 1U, v, a->len);
 			}
@@ -1591,12 +1774,42 @@ static void apply_table_row_write(struct zte_pond_ctx *ctx,
 		return;
 	}
 
+	if (e->class_id == 281 && ((idx == 9U && a->len == 12U) || (idx == 10U && a->len == 24U))) {
+		bool all_zero = true;
+		unsigned int b;
+
+		for (b = 4U; b < a->len; b++) {
+			if (v[b] != 0U) {
+				all_zero = false;
+				break;
+			}
+		}
+		if (all_zero)
+			tbl_remove_key(t, v, 4U);
+		else
+			tbl_insert_sorted(t, v, 4U, v, a->len);
+		return;
+	}
+
 	if (e->class_id == 309 && (idx == 7U || idx == 8U) && a->len == 24U) {
 		uint8_t ctrl = (v[0] >> 6) & 0x03U;
 		uint8_t rkey[2] = { (uint8_t)(v[0] & 0x3fU), v[1] };
 
 		if (ctrl == 1U)
 			tbl_insert_sorted(t, rkey, 2U, v, 24U);
+		else if (ctrl == 2U)
+			tbl_remove_key(t, rkey, 2U);
+		else if (ctrl == 3U)
+			t->row_count = 0;
+		return;
+	}
+
+	if (e->class_id == 310 && ((idx == 6U && a->len == 20U) || (idx == 7U && a->len == 22U))) {
+		uint8_t ctrl = (v[0] >> 6) & 0x03U;
+		uint8_t rkey[2] = { (uint8_t)(v[0] & 0x3fU), v[1] };
+
+		if (ctrl == 1U)
+			tbl_insert_sorted(t, rkey, 2U, v, a->len);
 		else if (ctrl == 2U)
 			tbl_remove_key(t, rkey, 2U);
 		else if (ctrl == 3U)
@@ -1727,7 +1940,9 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 	case OMCI_ACT_MIB_RESET:
 		zte_omci_mib_reset(ctx);
 		mark_datapath_dirty(ctx);
-		zte_pond_log_event(ctx, "omci", "MIB Reset completed");
+		zte_pond_log_event(ctx, "omci",
+				   "MIB Reset completed (TCI=%#06x)",
+				   (unsigned int)tci);
 		*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
 					       class_id, entity_id,
 					       OMCI_RES_SUCCESS, tx, tx_cap);
@@ -1748,7 +1963,8 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 
 	case OMCI_ACT_MIB_UPLOAD_NEXT: {
 		uint16_t seq;
-		uint8_t body[32];
+		uint8_t body[40];
+		size_t hdr;
 
 		if (payload_len < 2U) {
 			*tx_len_out = resp_result_only(ctx, tci, action, dev_id,
@@ -1758,14 +1974,22 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		}
 		seq = get_be16(payload);
 		memset(body, 0, sizeof(body));
+		/*
+		 * The extended form prefixes the attributes with their length;
+		 * the baseline form starts straight at the class.  Both start
+		 * with the same class/instance/mask triple after that.
+		 */
+		hdr = (dev_id == 0x0bU) ? 2U : 0U;
 		if (seq < ctx->upload_count) {
 			const struct zte_omci_upload_rec *r = &ctx->upload_recs[seq];
-			size_t blen = 6U + r->val_len;
+			size_t blen = hdr + 6U + r->val_len;
 
-			put_be16(&body[0], r->class_id);
-			put_be16(&body[2], r->entity_id);
-			put_be16(&body[4], r->mask);
-			memcpy(&body[6], r->vals, r->val_len);
+			if (hdr)
+				put_be16(&body[0], (uint16_t)r->val_len);
+			put_be16(&body[hdr + 0U], r->class_id);
+			put_be16(&body[hdr + 2U], r->entity_id);
+			put_be16(&body[hdr + 4U], r->mask);
+			memcpy(&body[hdr + 6U], r->vals, r->val_len);
 			ctx->last_tx = (struct zte_pond_last_tx){
 				true, tci, class_id, entity_id, action, OMCI_RES_SUCCESS
 			};
@@ -1774,10 +1998,11 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 						       dev_id == 0x0bU ? blen : 32U,
 						       tx, tx_cap);
 		} else {
-			/* Out-of-range seq: empty ME class 0x0000 terminator */
+			/* End of MIB: an empty extended content, zero padding for
+			 * the fixed-size baseline message. */
 			*tx_len_out = format_omci_resp(tci, action, dev_id,
 						       class_id, entity_id, body,
-						       dev_id == 0x0bU ? 6U : 32U,
+						       dev_id == 0x0bU ? 0U : 32U,
 						       tx, tx_cap);
 		}
 		return 0;
@@ -1987,11 +2212,15 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 				    (class_id == 65529 && idx == 4U)) {
 					ctx->auth_status = (int)v[0];
 					ctx->auth_status_dirty = true;
-					zte_pond_log_event(ctx, "auth",
-							   "OLT set auth status=%u (%s) via ME %u",
-							   (unsigned int)v[0],
-							   zte_auth_meaning_str((int)v[0]),
-							   (unsigned int)class_id);
+					zte_pond_log_event_prio(
+						ctx,
+						v[0] >= 2U ? LOG_WARNING :
+						(v[0] == 1U ? LOG_NOTICE : LOG_INFO),
+						"auth",
+						"OLT set auth status=%u (%s) via ME %u",
+						(unsigned int)v[0],
+						zte_auth_meaning_str((int)v[0]),
+						(unsigned int)class_id);
 				}
 			}
 		}
@@ -2156,8 +2385,21 @@ int zte_omci_handle_pdu(struct zte_pond_ctx *ctx, const uint8_t *rx,
 		};
 
 		if (dev_id == 0x0bU) {
-			put_be16(&body[3U + vlen], opt_mask);
-			put_be16(&body[5U + vlen], unexec_mask);
+			/*
+			 * Extended Get response layout is
+			 *   result(1) | attribute mask(2) | optional-attribute
+			 *   mask(2) | execution mask(2) | values
+			 * i.e. the two extra masks sit BEFORE the values. The
+			 * baseline format instead pins them to fixed trailing
+			 * offsets, which is why this branch had them appended
+			 * after the values: an OLT that parses the extended form
+			 * then reads our first four value bytes as the masks and
+			 * every attribute is shifted by four.
+			 */
+			if (vlen > 0U)
+				memmove(&body[7], &body[3], vlen);
+			put_be16(&body[3], opt_mask);
+			put_be16(&body[5], unexec_mask);
 			*tx_len_out = format_omci_resp(tci, action, dev_id,
 						       class_id, entity_id,
 						       body, 7U + vlen, tx, tx_cap);

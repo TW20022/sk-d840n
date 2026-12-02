@@ -682,8 +682,106 @@ zte_plugin_reset_overlay() {
 	rmdir "$mnt"
 }
 
+
+# ---- V5: Skyworth SK-D840N jffs2 five-partition sysupgrade -----------------
+# Layout: kernel(mtd2,8M) / dtb(mtd3,1M) / root(mtd5,241M jffs2).
+# sysupgrade.bin is a sysupgrade-tar containing one sysupgrade-*/ dir with:
+#   root  = jffs2 image (magic 0x1985)
+#   kernel= uImage      (magic 0x27051956)
+#   dtb   = FDT blob    (magic 0xd00dfeed)
+# Write order root -> dtb -> kernel (kernel last = rollback safe).
+# Config cannot be preserved (whole jffs2 root rewritten): use sysupgrade -n.
+zte_skd840n_tar_member() {
+	local tar="$1" member="$2" dir
+	dir="$($cmd < "$tar" 2>/dev/null | tar tf - 2>/dev/null | grep -m1 '^sysupgrade-.*/$')"
+	[ -n "$dir" ] || return 1
+	$cmd < "$tar" 2>/dev/null | tar xOf - "${dir}${member}" 2>/dev/null
+}
+
+zte_skd840n_check_image() {
+	local img="$1" dir sz root_sz part_sz magic
+	local root_max cmd
+	cmd="$(identify_if_gzip "$img")cat"
+
+	[ -f "$img" ] || { v "image file not found: $img"; return 1; }
+
+	dir="$($cmd < "$img" 2>/dev/null | tar tf - 2>/dev/null | grep -m1 '^sysupgrade-.*/$')"
+	[ -n "$dir" ] || { v "not a sysupgrade-tar image"; return 1; }
+
+	for m in root kernel dtb; do
+		$cmd < "$img" 2>/dev/null | tar tf - 2>/dev/null | grep -q "^${dir}${m}$" || {
+			v "sysupgrade image missing member: $m"
+			return 1
+		}
+	done
+
+	# magic checks
+	sz="$($cmd < "$img" 2>/dev/null | tar xOf - "${dir}root" 2>/dev/null | dd bs=2 count=1 2>/dev/null | hexdump -v -n2 -e '1/1 "%02x"')"
+	[ "$sz" = "8519" ] || { v "root image bad jffs2 magic: $sz (want 8519)"; return 1; }
+	sz="$($cmd < "$img" 2>/dev/null | tar xOf - "${dir}kernel" 2>/dev/null | dd bs=4 count=1 2>/dev/null | hexdump -v -n4 -e '1/1 "%02x"')"
+	[ "$sz" = "27051956" ] || { v "kernel image bad uImage magic: $sz (want 27051956)"; return 1; }
+	sz="$($cmd < "$img" 2>/dev/null | tar xOf - "${dir}dtb" 2>/dev/null | dd bs=4 count=1 2>/dev/null | hexdump -v -n4 -e '1/1 "%02x"')"
+	[ "$sz" = "d00dfeed" ] || { v "dtb image bad FDT magic: $sz (want d00dfeed)"; return 1; }
+
+	# root must fit root partition
+	root_sz="$($cmd < "$img" 2>/dev/null | tar xOf - "${dir}root" 2>/dev/null | wc -c)"
+	part_sz="$(cat /sys/class/mtd/mtd5/size 2>/dev/null)"
+	if [ -n "$part_sz" ] && [ "$root_sz" -gt "$part_sz" ]; then
+		v "root image ($root_sz) exceeds root partition ($part_sz)"
+		return 1
+	fi
+
+	v "SK-D840N sysupgrade image OK (root=${root_sz}B)"
+	return 0
+}
+
+zte_skd840n_do_upgrade() {
+	local img="$1" dir tmpdir mtd_root mtd_dtb mtd_kernel cmd
+	cmd="$(identify_if_gzip "$img")cat"
+
+	dir="$($cmd < "$img" 2>/dev/null | tar tf - 2>/dev/null | grep -m1 '^sysupgrade-.*/$')"
+	[ -n "$dir" ] || { v "not a sysupgrade-tar image"; return 1; }
+
+	mtd_root="$(find_mtd_index root)"
+	mtd_dtb="$(find_mtd_index dtb)"
+	mtd_kernel="$(find_mtd_index kernel)"
+	[ -n "$mtd_root" ] && [ -n "$mtd_dtb" ] && [ -n "$mtd_kernel" ] || {
+		v "SK-D840N partitions (root/dtb/kernel) not found"
+		return 1
+	}
+
+	tmpdir="$(mktemp -d /tmp/skd840n-upgrade.XXXXXX)" || return 1
+	$cmd < "$img" 2>/dev/null | tar xf - -C "$tmpdir" "$dir"root "$dir"kernel "$dir"dtb 2>/dev/null || {
+		v "failed to unpack sysupgrade-tar"
+		rm -rf "$tmpdir"
+		return 1
+	}
+
+	# 1) root (jffs2) -- erase then write, never in-place overwrite
+	v "erasing + writing root (mtd$mtd_root)..."
+	flash_erase "/dev/mtd${mtd_root}" 0 0 || { rm -rf "$tmpdir"; return 1; }
+	nandwrite -p "/dev/mtd${mtd_root}" "$tmpdir/${dir}root" || { rm -rf "$tmpdir"; return 1; }
+
+	# 2) dtb
+	v "erasing + writing dtb (mtd$mtd_dtb)..."
+	flash_erase "/dev/mtd${mtd_dtb}" 0 0 || { rm -rf "$tmpdir"; return 1; }
+	nandwrite -p "/dev/mtd${mtd_dtb}" "$tmpdir/${dir}dtb" || { rm -rf "$tmpdir"; return 1; }
+
+	# 3) kernel LAST -- guarantees reboot lands on new kernel
+	v "erasing + writing kernel (mtd$mtd_kernel)..."
+	flash_erase "/dev/mtd${mtd_kernel}" 0 0 || { rm -rf "$tmpdir"; return 1; }
+	nandwrite -p "/dev/mtd${mtd_kernel}" "$tmpdir/${dir}kernel" || { rm -rf "$tmpdir"; return 1; }
+
+	rm -rf "$tmpdir"
+	v "SK-D840N upgrade complete; rebooting"
+	return 0
+}
+
 platform_check_image() {
 	case "$(zte_board_name)" in
+		skyworth,sk-d840n)
+			zte_skd840n_check_image "$1"
+			;;
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"
 			;;
@@ -713,6 +811,12 @@ platform_check_image() {
 
 platform_do_upgrade() {
 	case "$(zte_board_name)" in
+		skyworth,sk-d840n)
+			zte_skd840n_do_upgrade "$1" || {
+				v "SK-D840N firmware flash failed"
+				return 1
+			}
+			;;
 		zte,zx279133-sr1010)
 			zte-fwslot flash "$1" || {
 				v "firmware flash failed; the running slot is unchanged"

@@ -405,7 +405,7 @@ static bool str_contains_ci(const char *hay, const char *needle)
 	return false;
 }
 
-static bool find_bin_calib_file(const char *dir, bool want_epon,
+static bool find_bin_calib_file(const char *dir, bool want_epon, bool exact_only,
 				char *out_path, size_t out_sz)
 {
 	static const char * const epon_cands[] = {
@@ -439,17 +439,19 @@ static bool find_bin_calib_file(const char *dir, bool want_epon,
 		    (fsz == 1028U || fsz == 1024U))
 			return true;
 	}
-	for (size_t i = 0; i < nsecond; i++) {
-		size_t fsz = 0;
-		if (file_exists_nonempty(dir, second[i], out_path, out_sz, &fsz) &&
-		    (fsz == 1028U || fsz == 1024U))
-			return true;
-	}
-	for (size_t i = 0; i < sizeof(generic_cands) / sizeof(generic_cands[0]); i++) {
-		size_t fsz = 0;
-		if (file_exists_nonempty(dir, generic_cands[i], out_path, out_sz, &fsz) &&
-		    (fsz == 1028U || fsz == 1024U))
-			return true;
+	if (!exact_only) {
+		for (size_t i = 0; i < nsecond; i++) {
+			size_t fsz = 0;
+			if (file_exists_nonempty(dir, second[i], out_path, out_sz, &fsz) &&
+			    (fsz == 1028U || fsz == 1024U))
+				return true;
+		}
+		for (size_t i = 0; i < sizeof(generic_cands) / sizeof(generic_cands[0]); i++) {
+			size_t fsz = 0;
+			if (file_exists_nonempty(dir, generic_cands[i], out_path, out_sz, &fsz) &&
+			    (fsz == 1028U || fsz == 1024U))
+				return true;
+		}
 	}
 
 	/* Scan top-level and `bob/` subdir for any 1028B/1024B *.bin (prefer mode tag) */
@@ -482,13 +484,14 @@ static bool find_bin_calib_file(const char *dir, bool want_epon,
 					closedir(d);
 					return true;
 				}
-				if (!fallback_path[0] && (size_t)fn < sizeof(fallback_path))
+				if (!exact_only && !fallback_path[0] &&
+				    (size_t)fn < sizeof(fallback_path))
 					memcpy(fallback_path, fp, (size_t)fn + 1U);
 			}
 		}
 		closedir(d);
 	}
-	if (fallback_path[0]) {
+	if (!exact_only && fallback_path[0]) {
 		snprintf(out_path, out_sz, "%s", fallback_path);
 		return true;
 	}
@@ -1156,8 +1159,18 @@ static bool find_gn_ascii_in_mounts(const struct calib_mount *mounts, size_t nmn
 static bool find_bin_in_mounts(const struct calib_mount *mounts, size_t nmnts,
 			       bool want_epon, struct calib_target *out)
 {
+	/* Pass 1: exact mode-matched *.bin across all mounts */
 	for (size_t m = 0; m < nmnts; m++) {
-		if (find_bin_calib_file(mounts[m].dir, want_epon,
+		if (find_bin_calib_file(mounts[m].dir, want_epon, true,
+					out->src_path, sizeof(out->src_path))) {
+			out->kind = CALIB_TARGET_BIN;
+			out->mnt_idx = (int)m;
+			return true;
+		}
+	}
+	/* Pass 2: cross-mode or generic *.bin fallback */
+	for (size_t m = 0; m < nmnts; m++) {
+		if (find_bin_calib_file(mounts[m].dir, want_epon, false,
 					out->src_path, sizeof(out->src_path))) {
 			out->kind = CALIB_TARGET_BIN;
 			out->mnt_idx = (int)m;
@@ -1231,12 +1244,13 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 	}
 
 #ifdef __linux__
-	static const char * const groups[3][3] = {
+	static const char * const groups[4][3] = {
 		{ "GN25L95_datas",  "GN25L95-datas",  NULL },
 		{ "parameter tags", "parameter_tags", "tagparam" },
+		{ "wlan",           NULL,             NULL },
 		{ "usercfg",        NULL,             NULL },
 	};
-	for (size_t g = 0; g < 3 && nmnts < MAX_CALIB_MOUNTS; g++) {
+	for (size_t g = 0; g < 4 && nmnts < MAX_CALIB_MOUNTS; g++) {
 		char mtd_dev[64], pidx[32];
 		const char *matched_name = NULL;
 
@@ -1265,120 +1279,6 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 		}
 	}
 #endif
-
-	/*
-	 * SK-D840N / OEM stock-firmware calibration source priority.
-	 *
-	 * The stock ZTE firmware keeps the per-board BOSA LUT in its own
-	 * jffs2 partitions, exposed at three well-known paths (see
-	 * /etc/default/S02ux3361):
-	 *   /wlan/GN28L95_datas/UX3361.ini              (primary)
-	 *   /userconfig/GN28L95_datas_backup/UX3361.ini (mirror)
-	 *   /etc/GPON_GN28L95_datas/UX3361.ini          (factory fallback)
-	 * These are per-unit measured tables (Table82/83 differ board to board),
-	 * so they always take precedence over the generic rootfs LUT.  A modern
-	 * OpenWrt native241 layout has no such partitions, so this scan simply
-	 * finds nothing there and we fall through to rootfs below.
-	 *
-	 * part_name is "oem-partition" (not "rootfs-*"): these are genuine
-	 * per-board data, so the rootfs generic-LUT manual guard does not apply.
-	 */
-	static const char * const oem_calib_dirs[] = {
-		"/etc/zte-pon/calib-oem",             /* restore-calib: per-board dump */
-		"/wlan/GN28L95_datas",
-		"/userconfig/GN28L95_datas_backup",
-		"/etc/GPON_GN28L95_datas",
-		"/userconfig/GN28L97_datas_backup",
-		"/wlan/GN28L97_datas",
-	};
-	const char *oem_override = getenv("ZTE_CALIB_OEM_DIR");
-	for (size_t d = 0; d < sizeof(oem_calib_dirs) / sizeof(oem_calib_dirs[0]) &&
-			   nmnts < MAX_CALIB_MOUNTS; d++) {
-		struct stat sb;
-		const char *scan_dir = oem_calib_dirs[d];
-		char oem_probe[512];
-		/*
-		 * ZTE_CALIB_OEM_DIR lets an operator point at a restored
-		 * per-board dump (restore-calib) without touching stock paths.
-		 * It is consulted once, at the first OEM slot.
-		 */
-		if (oem_override && *oem_override && d == 0) {
-			if (stat(oem_override, &sb) == 0 && S_ISDIR(sb.st_mode)) {
-				snprintf(oem_probe, sizeof(oem_probe), "%s", oem_override);
-				scan_dir = oem_probe;
-			}
-		}
-		if (stat(scan_dir, &sb) != 0 || !S_ISDIR(sb.st_mode))
-			continue;
-		/* Only register if the directory actually holds a LUT file. */
-		char probe[512];
-		bool has_lut = false;
-		static const char * const lut_names[] = {
-			"UX3361.ini", "UX3360.ini", "BOB_CHIP_SELECT",
-			"A2_Lower.txt", "Bias_LUT.txt",
-		};
-		for (size_t k = 0; k < sizeof(lut_names) / sizeof(lut_names[0]); k++) {
-			snprintf(probe, sizeof(probe), "%s/%s", scan_dir, lut_names[k]);
-			if (stat(probe, &sb) == 0) { has_lut = true; break; }
-		}
-		if (!has_lut)
-			continue;
-		snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir), "%s",
-			 scan_dir);
-		snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx), "oem%d", (int)d);
-		snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name), "oem-partition");
-		mounts[nmnts].mounted = false;
-		nmnts++;
-	}
-
-	/*
-	 * SK-D840N adaptation: the native241 layout has no dedicated
-	 * GN25L95_datas / usercfg MTD partition.  The OEM BOSA calibration
-	 * tables are shipped inside the rootfs by zte-pon-tools instead.
-	 * Register those directories as non-mounted sources so the existing
-	 * config scan and LUT lookup can find them.  Keep them last so a real
-	 * vendor partition still takes precedence.
-	 */
-	const char *rootfs_override = getenv("ZTE_CALIB_ROOTFS_DIR");
-	struct stat dummy;
-	static const char * const rootfs_calib_dirs[] = {
-		"/usr/share/zte-pon/calib/GN28L95_datas",
-		"/usr/share/zte-pon/calib/GN28L97_datas",
-	};
-	if (rootfs_override && *rootfs_override) {
-		/* test/deployment override: <dir>/GN28L95_datas : <dir>/GN28L97_datas */
-		char p95[512], p97[512];
-		snprintf(p95, sizeof(p95), "%s/GN28L95_datas", rootfs_override);
-		snprintf(p97, sizeof(p97), "%s/GN28L97_datas", rootfs_override);
-		if (p95[0] && stat(p95, &dummy) == 0 && S_ISDIR(dummy.st_mode)) {
-			snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir), "%.255s", p95);
-			snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx), "rootfs%d", (int)nmnts);
-			snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name), "rootfs-calib");
-			mounts[nmnts].mounted = false;
-			nmnts++;
-		}
-		if (nmnts < MAX_CALIB_MOUNTS && p97[0] && stat(p97, &dummy) == 0 && S_ISDIR(dummy.st_mode)) {
-			snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir), "%.255s", p97);
-			snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx), "rootfs%d", (int)nmnts);
-			snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name), "rootfs-calib");
-			mounts[nmnts].mounted = false;
-			nmnts++;
-		}
-		*nmnts_out = nmnts;
-		return;
-	}
-	for (size_t d = 0; d < sizeof(rootfs_calib_dirs) / sizeof(rootfs_calib_dirs[0]) &&
-			   nmnts < MAX_CALIB_MOUNTS; d++) {
-		struct stat sb;
-		if (stat(rootfs_calib_dirs[d], &sb) != 0 || !S_ISDIR(sb.st_mode))
-			continue;
-		snprintf(mounts[nmnts].dir, sizeof(mounts[nmnts].dir), "%s",
-			 rootfs_calib_dirs[d]);
-		snprintf(mounts[nmnts].part_idx, sizeof(mounts[nmnts].part_idx), "rootfs%d", (int)d);
-		snprintf(mounts[nmnts].part_name, sizeof(mounts[nmnts].part_name), "rootfs-calib");
-		mounts[nmnts].mounted = false;
-		nmnts++;
-	}
 	*nmnts_out = nmnts;
 }
 
@@ -1496,62 +1396,6 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	}
 
 	const struct calib_mount *src_mnt = &mounts[tgt.mnt_idx];
-
-	/*
-	 * SK-D840N rootfs-LUT guard (blank-vs-calibrated discrimination).
-	 *
-	 * The bundled rootfs LUTs are generic OEM data, not a per-board backup,
-	 * so blindly rewriting a healthy calibrated module is unsafe.  But the
-	 * UX3361 BOSA used on SK-D840N stores its tables in volatile registers:
-	 * after every power cycle the A2 header reads all-zero and the ONU falls
-	 * back to O1 until the host re-programs the LUT.  Requiring a manual
-	 * --force on every boot would leave the box permanently offline.
-	 *
-	 * Resolution: probe the A2 header (page 0x00 regs 0x00..0x0f).
-	 *   - all-zero  => blank / post-power-cycle module: auto-apply the LUT
-	 *                 (equivalent to --force), so the ONU comes back online.
-	 *   - non-zero  => an already-calibrated module (e.g. GN28L97 EEPROM
-	 *                 that survives power loss): keep the manual guard and
-	 *                 refuse to overwrite.  An explicit --force still wins.
-	 * Vendor MTD partitions keep their original automatic behaviour.
-	 */
-	if (!force && src_mnt->part_name &&
-	    !strncmp(src_mnt->part_name, "rootfs", 6)) {
-		uint8_t a2_head[16] = { 0 };
-		uint8_t probe[10] = { 0 };
-		bool blank = true;
-		int gfd = bosa_i2c_open(bus);
-		if (gfd >= 0) {
-			(void)bosa_select_page(gfd, bus, 0x00U, 5000U);
-			if (bosa_read(gfd, bus, 0x51U, 0x00U, a2_head,
-				      sizeof(a2_head)) == 0) {
-				for (size_t i = 0; i < sizeof(a2_head); i++) {
-					if (a2_head[i] != 0U) { blank = false; break; }
-				}
-			}
-			if (bosa_read(gfd, bus, 0x51U, 0x60U, probe,
-				      sizeof(probe)) == 0)
-				memcpy(a2_60, probe, 10);
-			bosa_i2c_close(gfd);
-		}
-		if (!blank) {
-			fprintf(stderr,
-				"zte-pon-calibrate: non-blank calibrated BOSA detected; "
-				"rootfs LUT (%s) will NOT overwrite it automatically. "
-				"Re-run with --force to write intentionally.\n",
-				tgt.src_path);
-			write_calib_state_file("needs_manual", "unknown", "none",
-					       src_mnt->part_idx, src_mnt->part_name,
-					       tgt.src_path, bus, 0, apd_head, a2_60, false);
-			exit_rc = 0;
-			goto out_cleanup;
-		}
-		fprintf(stderr,
-			"zte-pon-calibrate: blank BOSA (A2 header all-zero) on SK-D840N; "
-			"auto-applying rootfs LUT %s so the ONU can register.\n",
-			tgt.src_path);
-		/* fall through: blank module may be programmed without --force */
-	}
 
 	/* 4. Binary 1028B / 1024B path (F7005MV3 GN28L96 / G7615 GN28L95) */
 	if (tgt.kind == CALIB_TARGET_BIN) {
