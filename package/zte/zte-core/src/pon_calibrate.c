@@ -831,7 +831,17 @@ static int ux_soft_tx_toggle(int fd, int bus)
 		rc = bosa_write_delay(fd, bus, 0x51U, 0x6eU,
 				      (uint8_t)(cur6e & ~0x40U), 5000U, NULL);
 	}
-	return rc;
+	/* Some modules latch the first write; verify and retry the release. */
+	for (int t = 0; t < 3 && !rc; t++) {
+		uint8_t now = 0;
+		if (bosa_read(fd, bus, 0x51U, 0x6eU, &now, 1U) != 0)
+			return -EIO;
+		if (!(now & 0x40U))
+			return 0;
+		rc = bosa_write_delay(fd, bus, 0x51U, 0x6eU,
+				      (uint8_t)(now & ~0x40U), 5000U, NULL);
+	}
+	return rc ? rc : -EIO;
 }
 
 /*
@@ -841,7 +851,7 @@ static int ux_soft_tx_toggle(int fd, int bus)
  */
 static int program_ux_ini(int fd, int bus, const char *ini_path, bool is_ux3361,
 			  uint32_t *wrote_out, uint8_t apd_head[4],
-			  uint8_t a2_60[10])
+			  uint8_t a2_60[10], bool preserve_a2)
 {
 	struct ux_sec {
 		const char *sec;
@@ -893,6 +903,9 @@ static int program_ux_ini(int fd, int bus, const char *ini_path, bool is_ux3361,
 
 	/* Step 3: Write LUT tables in OEM order (A2_Table80h last restores 0xb7) */
 	for (size_t i = 0; i < nsec && !rc; i++) {
+		/* Generic fallback may preserve an existing Page 0x80 header. */
+		if (preserve_a2 && secs[i].page == 0x80U)
+			continue;
 		uint8_t vals[256];
 		bool pres[256];
 
@@ -918,10 +931,19 @@ static int program_ux_ini(int fd, int bus, const char *ini_path, bool is_ux3361,
 	}
 
 	/* Step 4: Release Soft TX Disable (0x6e BIT(6) pulse) & park at Page 0x80 */
-	if (!rc)
-		rc = ux_soft_tx_toggle(fd, bus);
+	if (!rc && preserve_a2) {
+		uint8_t b7 = 0;
+		(void)bosa_select_page(fd, bus, 0x80U, 5000U);
+		if (bosa_read(fd, bus, 0x51U, 0xb7U, &b7, 1U) == 0)
+			rc = bosa_write_delay(fd, bus, 0x51U, 0xb7U,
+					    (uint8_t)(b7 & ~0x01U), 5000U, NULL);
+	}
 	if (!rc) {
-		(void)bosa_select_page(fd, bus, 0x80U, 10000U);
+		(void)bosa_select_page(fd, bus, 0x80U, 5000U);
+		rc = ux_soft_tx_toggle(fd, bus);
+	}
+	if (!rc) {
+		(void)bosa_select_page(fd, bus, 0x00U, 10000U);
 		(void)bosa_read(fd, bus, 0x51U, 0x60U, a2_60, 10U);
 	}
 	return rc;
@@ -1291,6 +1313,56 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
  * signature, no calibration marker, and all LUT/APD bytes zero or erased.
  * A module that already carries calibration is left untouched.
  */
+static bool ux61_calib_range_blank(int fd, int bus,
+				   uint8_t start_reg, uint8_t end_reg)
+{
+	uint8_t buf[256];
+
+	for (unsigned int reg = start_reg; reg <= end_reg; ) {
+		unsigned int len = end_reg - reg + 1U;
+		if (len > sizeof(buf))
+			len = sizeof(buf);
+		memset(buf, 0, sizeof(buf));
+		if (bosa_read(fd, bus, 0x51U, (uint8_t)reg, buf, (uint16_t)len) != 0)
+			return false;
+		for (unsigned int i = 0; i < len; i++)
+			if (buf[i] != 0x00U && buf[i] != 0xffU)
+				return false;
+		reg += len;
+	}
+	return true;
+}
+
+
+static bool ux61_calibration_present(int fd, int bus, uint8_t apd_head[4])
+{
+	static const uint8_t pages[] = { 0x81U, 0x82U, 0x83U };
+	uint8_t buf[32];
+	bool apd_present = false;
+
+	(void)bosa_select_page(fd, bus, 0x83U, 5000U);
+	if (bosa_read(fd, bus, 0x51U, 0xc0U, apd_head, 4U) != 0)
+		return false;
+	for (size_t i = 0; i < 4U; i++)
+		if (apd_head[i] != 0x00U && apd_head[i] != 0xffU)
+			apd_present = true;
+	if (!apd_present)
+		return false;
+
+	for (size_t p = 0; p < sizeof(pages); p++) {
+		unsigned int nonblank = 0;
+		(void)bosa_select_page(fd, bus, pages[p], 5000U);
+		if (bosa_read(fd, bus, 0x51U, 0x80U, buf, sizeof(buf)) != 0)
+			return false;
+		for (size_t i = 0; i < sizeof(buf); i++)
+			if (buf[i] != 0x00U && buf[i] != 0xffU)
+				nonblank++;
+		if (nonblank < 16U)
+			return false;
+	}
+	return true;
+}
+
 static bool generic_blank_bosa(int fd, int bus,
 			       uint8_t apd_head[4], uint8_t a2_60[10])
 {
@@ -1312,15 +1384,41 @@ static bool generic_blank_bosa(int fd, int bus,
 
 	(void)bosa_select_page(fd, bus, 0x83U, 5000U);
 	(void)bosa_read(fd, bus, 0x51U, 0xc0U, apd, sizeof(apd));
-	(void)bosa_select_page(fd, bus, 0x00U, 5000U);
-	(void)bosa_read(fd, bus, 0x51U, 0x60U, a2, sizeof(a2));
 	for (size_t i = 0; i < sizeof(apd); i++)
 		if (apd[i] != 0x00U && apd[i] != 0xffU)
 			blank = false;
-	for (size_t i = 0; i < sizeof(a2); i++)
-		if (a2[i] != 0x00U && a2[i] != 0xffU)
-			blank = false;
 
+	/*
+	 * Page 0x00/0x60 is live SFP diagnostic data (temperature, Vcc,
+	 * TX bias/power, RX power), not a UX3361 calibration LUT.  It is
+	 * normally non-zero on a healthy module and must never be used as
+	 * evidence that calibration exists.  Instead inspect the exact
+	 * UX3361 LUT ranges the generic fallback writes.  Page 0x80 may
+	 * legitimately contain vendor headers and is preserved unchanged.
+	 */
+	static const struct {
+		uint8_t page, start_reg, end_reg;
+	} ux61_ranges[] = {
+		{ 0x81U, 0x80U, 0xeaU },
+		{ 0x82U, 0x80U, 0xeaU },
+		{ 0x83U, 0x80U, 0xeaU },
+		{ 0x84U, 0x80U, 0xffU },
+		{ 0x85U, 0x80U, 0xffU },
+		{ 0x86U, 0x80U, 0xaaU },
+	};
+	for (size_t i = 0; i < sizeof(ux61_ranges) / sizeof(ux61_ranges[0]); i++) {
+		(void)bosa_select_page(fd, bus, ux61_ranges[i].page, 5000U);
+		if (!ux61_calib_range_blank(fd, bus,
+					    ux61_ranges[i].start_reg,
+					    ux61_ranges[i].end_reg)) {
+			blank = false;
+			break;
+		}
+	}
+
+	/* Preserve live diagnostics for status reporting only. */
+	(void)bosa_select_page(fd, bus, 0x00U, 5000U);
+	(void)bosa_read(fd, bus, 0x51U, 0x60U, a2, sizeof(a2));
 	memcpy(apd_head, apd, 4U);
 	memcpy(a2_60, a2, 10U);
 	(void)bosa_select_page(fd, bus, 0x00U, 5000U);
@@ -1430,6 +1528,22 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	}
 
 	if (tgt.kind == CALIB_TARGET_NONE) {
+		int pfd = bosa_i2c_open(bus);
+		if (pfd >= 0) {
+			uint8_t present_apd[4] = { 0 };
+			if (ux61_calibration_present(pfd, bus, present_apd)) {
+				memcpy(apd_head, present_apd, 4U);
+				(void)bosa_select_page(pfd, bus, 0x00U, 5000U);
+				(void)bosa_read(pfd, bus, 0x51U, 0x60U, a2_60, 10U);
+				write_calib_state_file(
+					"already_calibrated", "UX3361", "eeprom",
+					"none", "bosa", "auto-detect",
+					bus, 0, apd_head, a2_60, true);
+				bosa_i2c_close(pfd);
+				goto out_cleanup;
+			}
+			bosa_i2c_close(pfd);
+		}
 		fprintf(stderr,
 			"zte-pon-calibrate: no matching calibration data found (BOB_CHIP_SELECT=%d)\n",
 			cfg.chip_sel);
@@ -1445,7 +1559,7 @@ int zte_pon_calibrate_main(int argc, char **argv)
 					int prc = program_ux_ini(gfd, bus,
 							ZTE_GENERIC_UX61_INI,
 							true, &gwrote,
-							g_apd, g_a2);
+							g_apd, g_a2, true);
 					if (prc == 0 && gwrote > 0U) {
 						write_calib_state_file(
 							"generic_applied", "UX3361",
@@ -1522,11 +1636,11 @@ int zte_pon_calibrate_main(int argc, char **argv)
 	if (tgt.kind == CALIB_TARGET_UX3361_INI) {
 		chip_used = "UX3361";
 		fmt_used = "ini";
-		prc = program_ux_ini(fd, bus, tgt.src_path, true, &wrote, apd_head, a2_60);
+		prc = program_ux_ini(fd, bus, tgt.src_path, true, &wrote, apd_head, a2_60, false);
 	} else if (tgt.kind == CALIB_TARGET_UX3360_INI) {
 		chip_used = "UX3360";
 		fmt_used = "ini";
-		prc = program_ux_ini(fd, bus, tgt.src_path, false, &wrote, apd_head, a2_60);
+		prc = program_ux_ini(fd, bus, tgt.src_path, false, &wrote, apd_head, a2_60, false);
 	} else if (tgt.kind == CALIB_TARGET_GN28L95_ASCII) {
 		chip_used = "GN28L95";
 		fmt_used = "ascii";
