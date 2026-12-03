@@ -30,6 +30,9 @@
 
 #include "zte_pond.h"
 
+/* Bundled generic UX3361 LUT, installed by zte-pon-tools. */
+#define ZTE_GENERIC_UX61_INI "/usr/share/zte-pon/calib/GN28L95_datas/UX3361.ini"
+
 /* Optional mock I2C callbacks for host ASan/UBSan unit testing */
 typedef int (*zc_i2c_read_fn)(int bus, uint8_t addr, uint8_t reg,
 			      uint8_t *out, uint16_t len);
@@ -1282,6 +1285,48 @@ static void mount_all_calib_sources(struct calib_mount mounts[MAX_CALIB_MOUNTS],
 	*nmnts_out = nmnts;
 }
 
+/*
+ * Guarded last-resort calibration.  Only allow the bundled generic UX3361
+ * LUT to be written when the BOSA EEPROM is provably blank: no ASCII chip
+ * signature, no calibration marker, and all LUT/APD bytes zero or erased.
+ * A module that already carries calibration is left untouched.
+ */
+static bool generic_blank_bosa(int fd, int bus,
+			       uint8_t apd_head[4], uint8_t a2_60[10])
+{
+	uint8_t sig[8] = { 0 }, marker = 0;
+	uint8_t apd[4] = { 0 }, a2[10] = { 0 };
+	bool blank = true;
+
+	(void)bosa_select_page(fd, bus, 0x81U, 5000U);
+	(void)bosa_read(fd, bus, 0x51U, 0x88U, &marker, 1U);
+	(void)bosa_read(fd, bus, 0x51U, 0x80U, sig, sizeof(sig));
+	for (size_t i = 0; i < sizeof(sig); i++) {
+		if (sig[i] >= 0x20U && sig[i] <= 0x7eU) {
+			blank = false; /* ASCII chip signature present */
+			break;
+		}
+	}
+	if (marker != 0x00U && marker != 0xffU)
+		blank = false;
+
+	(void)bosa_select_page(fd, bus, 0x83U, 5000U);
+	(void)bosa_read(fd, bus, 0x51U, 0xc0U, apd, sizeof(apd));
+	(void)bosa_select_page(fd, bus, 0x00U, 5000U);
+	(void)bosa_read(fd, bus, 0x51U, 0x60U, a2, sizeof(a2));
+	for (size_t i = 0; i < sizeof(apd); i++)
+		if (apd[i] != 0x00U && apd[i] != 0xffU)
+			blank = false;
+	for (size_t i = 0; i < sizeof(a2); i++)
+		if (a2[i] != 0x00U && a2[i] != 0xffU)
+			blank = false;
+
+	memcpy(apd_head, apd, 4U);
+	memcpy(a2_60, a2, 10U);
+	(void)bosa_select_page(fd, bus, 0x00U, 5000U);
+	return blank;
+}
+
 int zte_pon_calibrate_main(int argc, char **argv)
 {
 	bool force = false;
@@ -1388,6 +1433,50 @@ int zte_pon_calibrate_main(int argc, char **argv)
 		fprintf(stderr,
 			"zte-pon-calibrate: no matching calibration data found (BOB_CHIP_SELECT=%d)\n",
 			cfg.chip_sel);
+		/* Guarded generic fallback: only for a provably blank BOSA. */
+		if (!g_mock_i2c_write && access(ZTE_GENERIC_UX61_INI, R_OK) == 0) {
+			int gfd = bosa_i2c_open(bus);
+
+			if (gfd >= 0) {
+				uint8_t g_apd[4] = { 0 }, g_a2[10] = { 0 };
+				uint32_t gwrote = 0;
+
+				if (generic_blank_bosa(gfd, bus, g_apd, g_a2)) {
+					int prc = program_ux_ini(gfd, bus,
+							ZTE_GENERIC_UX61_INI,
+							true, &gwrote,
+							g_apd, g_a2);
+					if (prc == 0 && gwrote > 0U) {
+						write_calib_state_file(
+							"generic_applied", "UX3361",
+							"generic-ini", "none",
+							"rootfs", ZTE_GENERIC_UX61_INI,
+							bus, gwrote, g_apd, g_a2, true);
+						exit_rc = 0;
+					} else {
+						fprintf(stderr,
+							"zte-pon-calibrate: generic UX3361 fallback failed (rc=%d, wrote=%u)\n",
+							prc, (unsigned int)gwrote);
+						write_calib_state_file(
+							"failed", "UX3361",
+							"generic-ini", "none",
+							"rootfs", ZTE_GENERIC_UX61_INI,
+							bus, 0, g_apd, g_a2, false);
+						exit_rc = 1;
+					}
+				} else {
+					/* Already calibrated: never overwrite. */
+					write_calib_state_file(
+						"needs_manual", "unknown", "none",
+						mounts[0].part_idx,
+						mounts[0].part_name, mounts[0].dir,
+						bus, 0, g_apd, g_a2, false);
+					exit_rc = 1;
+				}
+				bosa_i2c_close(gfd);
+				goto out_cleanup;
+			}
+		}
 		write_calib_state_file("missing", "unknown", "none",
 				       mounts[0].part_idx, mounts[0].part_name,
 				       mounts[0].dir, bus, 0, apd_head, a2_60, false);

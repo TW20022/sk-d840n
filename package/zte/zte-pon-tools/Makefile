@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=zte-pon-tools
 PKG_VERSION:=2.1
-PKG_RELEASE:=12
+PKG_RELEASE:=13
 PKG_FILE_DEPENDS:=$(CURDIR)/files
 PKG_LICENSE:=GPL-2.0-only
 
@@ -47,6 +47,9 @@ define Package/zte-pon-tools/install
 	$(INSTALL_BIN) ./files/zte-onu-bridge-test $(1)/usr/sbin/zte-onu-bridge-test
 	$(LN) zte-core $(1)/usr/sbin/zte-pond
 	$(LN) zte-core $(1)/usr/sbin/zte-ponctl
+	$(INSTALL_DIR) $(1)/usr/share/zte-pon/calib/GN28L95_datas
+	$(INSTALL_DATA) ./files/calib/GN28L95_datas/UX3361.ini \
+		$(1)/usr/share/zte-pon/calib/GN28L95_datas/UX3361.ini
 	$(LN) zte-core $(1)/usr/sbin/zte-pon-calibrate
 	$(LN) ../sbin/zte-core $(1)/usr/bin/zte-pondctl
 	$(LN) ../sbin/zte-core $(1)/usr/bin/pondctl
