@@ -1,0 +1,33 @@
+#!/bin/sh
+# Keep the factory-installed ZTE/PON/SQM component set explicit in apk's
+# world file so `apk del` can never remove them as "unneeded" (which made
+# the PON page, ponctl and SQM vanish while their /etc/config survived).
+# Ported from TW20022/sk-d840n@1af89bdba7 (ZWRT master lacks this fix).
+world=/etc/apk/world
+[ -f "$world" ] || exit 0
+
+if [ -s "$world" ] && [ "$(tail -c 1 "$world" | wc -l)" -eq 0 ]; then
+	printf '\n' >> "$world"
+fi
+
+for pkg in \
+	kmod-zte-npu \
+	kmod-zte-npu-pon \
+	kmod-zte-direct-ge \
+	kmod-zte-fnoffload \
+	npu-qos \
+	sqm-npu-policy \
+	luci-app-zte-pon \
+	luci-i18n-zte-pon-zh-cn \
+	luci-app-zte-sqm \
+	luci-i18n-zte-sqm-zh-cn \
+	luci-app-prism \
+	zte-core \
+	zte-pon-tools \
+	zx-sec-ctl
+do
+	grep -qxF "$pkg" "$world" || printf '%s\n' "$pkg" >> "$world"
+done
+
+sort -u "$world" > "$world.tmp" && mv "$world.tmp" "$world"
+exit 0
