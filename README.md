@@ -1,0 +1,128 @@
+<img src="https://avatars.githubusercontent.com/u/53193414?s=200&v=4" alt="ImmortalWrt logo" width="140" height="140" align="right">
+
+# ImmortalWrt for ZTE ZX279133 / ZX279132
+
+基于 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) `v25.12.1` 与 **Linux 7.3.4** 内核，面向中兴 **ZX279133 / ZX279132 (ARM64 Cortex-A53)** 路由与光猫家族的开源统一适配分支。
+
+所有机型均遵循标准 ImmortalWrt 目录与构建规范，无需额外脚本或自定义 `defconfig`，直接通过 `make menuconfig` 选择机型即可编译产出可刷写固件。
+
+---
+
+## 核心特性
+
+- **统一硬件转发分层**：标准 `nf_flow_table` → `fnoffload.ko` → `npu.ko` 三层架构，支持 IPv4/IPv6、802.1Q VLAN、PPPoE、NAT44/NAT66 及 DS-Lite / 6in4 / 6rd / IPIP / GRE / VXLAN / WireGuard / IPsec 硬件加速。
+- **NPU Smart SQM v5 与 L7 应用流控**：全机型启用 32 MiB `se-ddr`、1000 槽 PPU 纯 SRAM 硬件 DPI、2028 桶 PLCR-4K 硬件限速、内置 `ZOAF v2` 应用特征库、按应用/终端时长与流量配额管控及 C11 `autorate`（默认 `experimental_sqm=0` 保持线速透传）。
+- **TUN 零 `sk_buff` XDP 直通加速**：`kmod-npu-tun` 替代标准 `kmod-tun`，提供 64 帧批量 XDP 直灌与硬件 L4 校验和卸载，支持 Mihomo / Sing-box / Prism / Tailscale / EasyTier / ZeroTier / OpenVPN。
+- **BTTL SEC / TRNG 硬件加解密**：支持 AES-GCM / CBC / CTR / CCM、SM4 / SM3、SHA1–512 等算法，配套 `/dev/crypto`、OpenSSL 硬件引擎、kTLS 与 IPsec ESP GRO 卸载。
+- **原生光猫 PON 与纯二层透明桥加速**：支持 XG-PON / XGS-PON / GPON / 10G-EPON，提供原生 PLOAM/OMCI（含华为 OLT 兼容、16 位 Hex SN、自定义 PON MAC）、多芯片 BOSA 光校准及 `D-13 v2` 纯二层光猫桥硬件加速。
+
+---
+
+## 支持机型
+
+在 `make menuconfig` 中依次选择：`Target System (ZTE SoCs)` → `Subtarget (ZX279133 based boards)` → `Target Profile`。
+
+| 机型名称 | Target Profile | SoC / 内存 | 网口与光口硬件 | 闪存与分区方案 | 生成固件产物 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **ZTE ZXSLC SR1010** | `zte_zxslc-sr1010` | ZX279133 (双核 A53)<br>512 MiB | 1× 2.5G WAN + 4× 2.5G LAN (`RTL8372N` DSA 经 10GBase-R) + USB | 128 MiB SPI-NAND，保留原厂双槽 (`firmware-slot1/2` 各 41 MiB) + `Plugin/.owrt` 共享叠加层，可与原厂系统互切 | `squashfs-sysupgrade.bin`（原厂包格式）<br>`initramfs.itb` |
+| **ZTE ZXSLC SR1010 Max** | `zte_zxslc-sr1010-max` | ZX279133 (双核 A53)<br>512 MiB | 同 SR1010 | 合并大空间单槽：`16 MiB` 纯 FIT `kernel` + `106 MiB` 共享动态 UBI（`ubi0:rootfs` + `ubi0:rootfs_data`） | `squashfs-sysupgrade.bin`<br>`initramfs-factory.bin`<br>`initramfs.itb` |
+| **STAR SG350H**<br>*(兼容 SG351 / SG350 v1.1)* | `star_sg350h` | ZX279133 (双核 A53)<br>512 MiB | XG-PON/GPON/EPON 光口（`UX3361`/`UX3360`/`GN28L95`/`GN28L97` + EEPROM 校准）+ 1× 2.5G (`GPY211C`) + 3× 1G + USB | 兼容并行 NAND 与 SPI-NAND；`32 MiB` `zxboot` `kernel1` 纯 FIT 槽 + `211 MiB` 共享动态 UBI | `squashfs-sysupgrade.bin`<br>`initramfs-factory.bin`<br>`initramfs.itb` |
+| **ZTE ZXHN F7005MV3** | `zte_f7005mv3` | ZX279133 (双核 A53)<br>512 MiB | 10G XG-PON/GPON/EPON 光口（`GN28L96`/`GN28L97` 校准）+ 1× 2.5G (`RTL8221B`) + 3× 1G | 256 MiB SPI-NAND：`16 MiB` `kernel` + `233 MiB` 共享动态 UBI | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
+| **ZTE ZXHN G7615**<br>*(兼容 CU / CT)* | `zte_g7615` | ZX279132 (四核 A53)<br>512 MiB | 10G XG-PON/GPON/10G-EPON 光口 + 1× 2.5G (`RTL8221B`) + 3× 1G + USB | SPI-NAND：`8 MiB` `kernel` + 共享动态 UBI（64-bit FIT `conf@132SG`） | `squashfs-sysupgrade.bin`<br>`initramfs.itb` |
+
+---
+
+## 插件与软件包支持情况
+
+### 1. 默认随机型自动选装
+
+通过标准 `target.mk`、`DEVICE_PACKAGES` 与 `target/linux/zte/image/Config.in` 自动按板型装配，无需手动维护包列表：
+
+| 类别 | 软件包 / 插件 | 适用机型 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **NPU 核心驱动** | `kmod-zte-npu`、`kmod-zte-fnoffload`、`kmod-npu-tun` | 全部 5 机型 | NPU 硬件转发、flowtable 卸载与 XDP 加速 TUN 驱动（替代 `kmod-tun`） |
+| **板级网络驱动** | `kmod-zte-rtl8372n` | SR1010 / SR1010 Max | RTL8372N DSA 交换机与 10G Conduit 驱动 |
+| **板级光口驱动** | `kmod-zte-direct-ge`、`kmod-zte-npu-pon` | SG350H / F7005MV3 / G7615 | 直连千兆口与原生 PON 光口驱动 |
+| **核心控制与加密** | `zte-core`、`zx-sec-ctl`、`libopenssl-devcrypto`、`kmod-tls` | 全部 5 机型 | C11 多合一控制工具（`/dev/zx279133-ctl` 二进制 `ioctl`）、BTTL SEC/kTLS 硬件加速 |
+| **NPU SQM / DPI** | `npu-qos`、`sqm-npu-policy`、`luci-app-zte-sqm` | 全部 5 机型 | NPU Smart SQM v5、ZOAF v2 应用识别/限速/配额、客户端行为统计与 `autorate` |
+| **原生 PON 管理** | `zte-pon-tools`、`luci-app-zte-pon` | SG350H / F7005MV3 / G7615 | PON O1–O5 状态、光功率 DDM、BOSA 校准、OMCI、SN/MAC 修改与脱敏诊断导出 |
+| **双槽切换管理** | `zte-fwslot`、`zte-sr1010-shared-overlay`、`luci-app-zte-fwslot` | SR1010（双槽） | SR1010 原厂/ImmortalWrt 双槽切换与 `Plugin/.owrt` 共享叠加层（`SR1010 Max` 仅保留 `zte-fwslot`） |
+| **基础 LuCI 与系统** | `luci-base`、`luci-mod-admin-full`、`luci-app-firewall`、`luci-theme-design`、`luci-theme-bootstrap`、`luci-app-cpufreq`、`autocore`、`firewall4` | 全部 5 机型 | 完整 LuCI Web 管理（默认 Design 主题与中文界面）、防火墙、CPU 调频与硬件流表状态 |
+
+### 2. 仓库内置可选插件（`make menuconfig` 按需勾选）
+
+| 插件 / 软件包 | 目录位置 | 功能说明 |
+| :--- | :--- | :--- |
+| **`luci-app-zte-iptv`**<br>*(含 `zte-iptv-omcproxy`、`zte-iptv-msd`)* | `package/zte/` | ZTE 专用 IPTV 管理：支持纯二层桥接（联动 `D-13 v2` 硬件加速）、纯 `fw4` IGMPv2/v3 & MLDv2 组播代理、以及组播/FCC/RTSP 转 HTTP 单播（MSD Hub） |
+| **`luci-app-prism`** | `package/fxfall/luci-app-prism` | 轻量级透明代理路由与 NPU TUN 直通控制器，支持大陆 CIDR 分流（保活硬件流表）、预留内存 Fake-IP 持久化及 NPU/SEC 状态监控 |
+| **`luci-app-flowproxy`** | `package/fxfall/luci-app-flowproxy` | FlowProxy 流量分流管理界面 |
+| **`dae`** | `package/network/services/dae` | eBPF 高性能透明代理服务（v2.1.1） |
+| **`mcfast`** | `package/network/services/mcfast` | 基于 eBPF 的组播入口快速转发服务 |
+| **`luci-app-fwupdate`** / `fwupdate` | `package/utils/` | GitHub Releases 固件版本检测与在线升级插件 |
+| **`luci-app-lxc`** | `package/utils/luci-app-lxc` | LXC 容器 Web 管理界面 |
+| **`luci-theme-aerowrt`** | `package/utils/luci-theme-aerowrt` | AeroWRT 主题 |
+
+---
+
+## 编译指南（标准 ImmortalWrt 流程）
+
+### 1. 环境准备（Debian / Ubuntu Linux）
+
+```bash
+sudo apt update -y
+sudo apt install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+  bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+  g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+  libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+  libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+  ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+  python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+  upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+```
+
+> ARM64 Linux 主机（如 Debian Trixie arm64）可省略 `gcc-multilib`、`g++-multilib`、`lib32gcc-s1`、`libc6-dev-i386`。
+
+### 2. 拉取与安装 Feeds
+
+```bash
+./scripts/feeds update -a
+./scripts/feeds install -a
+```
+
+### 3. 配置目标机型并编译
+
+方式一：交互式 `menuconfig`（推荐）
+
+```bash
+make menuconfig
+# Target System -> ZTE SoCs
+# Subtarget     -> ZX279133 based boards
+# Target Profile -> 选择 SR1010 / SR1010 Max / SG350H / F7005MV3 / G7615
+# （可选）Target Images -> ramdisk 以同时生成 initramfs / initramfs-factory.bin
+
+make download -j$(nproc)
+make -j$(nproc)
+```
+
+方式二：命令行快速生成单板 `.config`
+
+```bash
+cat > .config <<'EOF'
+CONFIG_TARGET_zte=y
+CONFIG_TARGET_zte_zx279133=y
+CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+EOF
+# 可替换为: zte_zxslc-sr1010 | zte_zxslc-sr1010-max | star_sg350h | zte_f7005mv3 | zte_g7615
+
+make defconfig
+make -j$(nproc)
+```
+
+编译完成后，固件镜像位于 `bin/targets/zte/zx279133/`。
+
+---
+
+## 致谢与许可
+
+- 基于 [OpenWrt](https://openwrt.org/) 与 [ImmortalWrt](https://github.com/immortalwrt/immortalwrt) 构建。
+- 遵循 GPL-2.0-only 及各软件包对应开源许可证。

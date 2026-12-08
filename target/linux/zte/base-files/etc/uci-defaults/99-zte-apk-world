@@ -1,0 +1,40 @@
+#!/bin/sh
+# Keep the factory-installed ZTE/PON/SQM component set explicit in apk's
+# world file.  These packages are baked into the image, but if they are
+# absent from /etc/apk/world any later `apk del` (including the one issued
+# by LuCI's Software page) makes apk recompute the installed set from the
+# world and removes them as "unneeded" - PON page, ponctl and SQM vanish
+# while their /etc/config files survive as conffiles.
+
+world=/etc/apk/world
+[ -f "$world" ] || exit 0
+
+# Do not concatenate onto a file whose last line has no trailing newline.
+if [ -s "$world" ] && [ "$(tail -c 1 "$world" | wc -l)" -eq 0 ]; then
+	printf '\n' >> "$world"
+fi
+
+for pkg in \
+	kmod-zte-npu \
+	kmod-zte-npu-pon \
+	kmod-zte-direct-ge \
+	kmod-zte-fnoffload \
+	npu-qos \
+	sk-layout-check \
+	sqm-npu-policy \
+	luci-app-zte-pon \
+	luci-i18n-zte-pon-zh-cn \
+	luci-app-zte-sqm \
+	luci-i18n-zte-sqm-zh-cn \
+	zte-core \
+	zte-pon-tools \
+	zx-sec-ctl
+	zte-mesh
+	luci-app-zte-mesh
+	luci-i18n-zte-mesh-zh-cn
+do
+	grep -qxF "$pkg" "$world" || printf '%s\n' "$pkg" >> "$world"
+done
+
+sort -u "$world" > "$world.tmp" && mv "$world.tmp" "$world"
+exit 0

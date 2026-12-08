@@ -1,0 +1,11 @@
+--- a/drivers/net/wireless/realtek/rtl8xxxu/8188e.c
++++ b/drivers/net/wireless/realtek/rtl8xxxu/8188e.c
+@@ -1867,6 +1867,8 @@
+ 	.init_reg_pkt_life_time = 1,
+ 	.gen2_thermal_meter = 1,
+ 	.hw_feature_report = 0,
++	.supports_ap = 1,
++	.max_macid_num = 32,
+ 	.max_sec_cam_num = 32,
+ 	.adda_1t_init = 0x0b1b25a0,
+ 	.adda_1t_path_on = 0x0bdb25a0,
