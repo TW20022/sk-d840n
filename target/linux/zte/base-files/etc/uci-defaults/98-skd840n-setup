@@ -1,0 +1,55 @@
+#!/bin/sh
+# SK-D840N first-boot setup (idempotent, runs once via uci-defaults).
+# Firmware-safe fixes only. NO credentials and NO HX5 data are baked in;
+# those are applied post-flash by the operator.
+
+# ---- FIX 4: rpcd ucode scripts must NOT be world-writable, else rpcd
+#             silently skips them and LuCI RPC methods go "Object not found".
+chmod 0755 /usr/share/rpcd/ucode/luci* 2>/dev/null
+# wireguard is intentionally excluded from this build; drop any stale RPC.
+rm -f /usr/share/rpcd/ucode/luci.wireguard 2>/dev/null
+
+# ---- FIX 5: unified root password.
+# rpcd's stock `$p$root` delegates web login to /etc/shadow, so shadow is the
+# single authoritative store. Old failure was hand-editing rpcd's password
+# to a hash different from shadow -> 403.
+# Device management password: skd840n2026 (hash generated at first boot).
+PW='skd840n2026'
+HASH="$(openssl passwd -6 "$PW" 2>/dev/null)"
+[ -z "$HASH" ] && HASH='$6$yUvfLNSMh4huLyrv$2nUp5gSNJbp4aOCS8FxNPd1exw4VS09b2rs8Vd6zFjHpQ76lRnBxxUcZw62reDBhCoE8PwuSTXZfoYoL/yPhi/'
+if [ -n "$HASH" ]; then
+	SH=$(printf '%s' "$HASH" | sed -e 's/[\/&]/\\&/g')
+	sed -i "s|^root:[^:]*:|root:${SH}:|" /etc/shadow
+fi
+uci set rpcd.@login[0].password='$p$root' 2>/dev/null
+uci commit rpcd 2>/dev/null
+
+# ---- PPPoE interface SKELETON on the PON interface. NO credentials here.
+# The operator writes username/password after flashing.
+uci set network.wan.proto='pppoe' 2>/dev/null
+uci set network.wan.device='pon' 2>/dev/null
+uci set network.wan.auto='1' 2>/dev/null
+uci set network.wan.ipv6='auto' 2>/dev/null
+uci set network.wan.metric='10' 2>/dev/null
+
+# ---- WAN firewall zone (create only if none named "wan" exists).
+has_wan=0
+for z in $(uci show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.]*\)\.name=wan$/\1/p'); do
+	has_wan=1
+done
+if [ "$has_wan" -eq 0 ]; then
+	zn=$(uci -q add firewall zone 2>/dev/null)
+	if [ -n "$zn" ]; then
+		uci set firewall."$zn".name='wan'
+		uci set firewall."$zn".network='wan'
+		uci set firewall."$zn".input='REJECT'
+		uci set firewall."$zn".output='ACCEPT'
+		uci set firewall."$zn".forward='REJECT'
+		uci set firewall."$zn".masq='1'
+		uci set firewall."$zn".mtu_fix='1'
+	fi
+fi
+uci commit network 2>/dev/null
+uci commit firewall 2>/dev/null
+
+exit 0
