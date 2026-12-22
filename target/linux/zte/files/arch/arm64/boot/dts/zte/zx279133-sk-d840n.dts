@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/dts-v1/;
+
+/*
+ * Skyworth SK-D840N — ZX279133 XG-PON ONU (huxiangjs community U-Boot, raw SPI-NAND).
+ *
+ * Optical/NPU hardware is shared with the ZWRT xgpon-onu family
+ * (SG350H/F7005MV3). The flash map is the huxiangjs/vendor 4.19 "native241"
+ * layout, byte-for-byte identical to the DTB decompiled from the running
+ * stock system (decompiled/sk-d840n-community-4.19.dts, part@256):
+ *
+ *   mtd1 boot             0x00000000 0x00200000  (2M, ro)
+ *   mtd2 kernel           0x00200000 0x00800000  (8M, uImage)
+ *   mtd3 dtb              0x00a00000 0x00100000  (1M, bare dtb)
+ *   mtd4 parameter tags   0x00b00000 0x00400000  (4M, ro)
+ *   mtd5 root             0x00f00000 0x0f100000  (241M, jffs2, to end of chip)
+ *
+ * The installed huxiangjs U-Boot hard-codes `root=/dev/mtdblock5`. The mtdN
+ * numbering is therefore PINNED with /aliases mtd1..mtd5 below, so root is
+ * always mtd5 regardless of CONFIG_MTD_PARTITIONED_MASTER. There is NO
+ * separate scratch partition and NO `rootfstype=squashfs`: both would move
+ * root off mtd5 (or mount it as the wrong fs) and produce a silent VFS panic.
+ *
+ * NOTE: the community U-Boot boots a bare dtb from its own partition, so the
+ * in-flash DTB is produced separately (see image/Makefile). This DTS is used
+ * to build both the kernel-embedded FDT and that standalone dtb blob.
+ */
+
+#include <dt-bindings/input/input.h>
+
+#include "zx279133-xgpon-onu.dtsi"
+
+/ {
+	model = "Skyworth SK-D840N";
+	compatible = "skyworth,sk-d840n", "zte,zx279133";
+
+	aliases {
+		/* Pin /dev/mtdN numbering: root MUST stay mtd5 for the stock U-Boot. */
+		mtd1 = &bootpart;
+		mtd2 = &kernelpart;
+		mtd3 = &dtbpart;
+		mtd4 = &tagspart;
+		mtd5 = &rootpart;
+	};
+
+	chosen {
+		/* Must match CONFIG_CMDLINE (FORCE=y) and sk-layout-check. */
+		bootargs = "console=ttyAMA0,115200n8 root=/dev/mtdblock5 rootfstype=jffs2 ro rootwait";
+		stdout-path = "serial0:115200n8";
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		button-reset {
+			label = "reset";
+			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+/*
+ * 2.5G LAN1: external Realtek RTL8226-CG on MDIO1 address 5.
+ *
+ * SG350H uses a GPY211C at MDIO1:7, but SK-D840N does not: the vendor
+ * 4.19 board data names `phy_RTL8226` and the 7.3 kernel reports
+ * "MDIO device at address 7 is missing".  Binding the wrong PHY leaves
+ * LAN1 without a carrier, especially at 100M.  RTL8226 is a C45 PHY and
+ * the in-tree realtek driver matches it by PHY ID, so the generic C45
+ * compatible string is the correct binding here.
+ */
+&mdio1 {
+	status = "okay";
+
+	rtl8226: ethernet-phy@5 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x5>;
+	};
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&nppt {
+	label = "lan1";
+	phy-handle = <&rtl8226>;
+};
+
+&direct_ge_ports {
+	port@1 { label = "lan2"; };
+	port@2 { label = "lan3"; };
+	port@3 { label = "lan4"; };
+};
+
+/* Optical transmitter power-enable pad. */
+&pon_port {
+	txp-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+};
+
+/*
+ * Raw SPI-NAND, huxiangjs native241 layout: five fixed partitions, bare
+ * uImage + bare dtb + jffs2 root. No mtd-concat, no UBI, no scratch.
+ */
+&spifc {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <50000000>;
+
+		/delete-node/ partitions;
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			bootpart: partition@0 {
+				label = "boot";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			kernelpart: partition@200000 {
+				label = "kernel";
+				reg = <0x00200000 0x00800000>;
+			};
+
+			dtbpart: partition@a00000 {
+				label = "dtb";
+				reg = <0x00a00000 0x00100000>;
+			};
+
+			tagspart: partition@b00000 {
+				label = "parameter tags";
+				reg = <0x00b00000 0x00400000>;
+				read-only;
+			};
+
+			rootpart: partition@f00000 {
+				label = "root";
+				reg = <0x00f00000 0x0f100000>;
+			};
+		};
+	};
+};
