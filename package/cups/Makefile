@@ -124,7 +124,7 @@ define Build/Configure
 		--enable-default-shared \
 		--enable-shared \
 		--enable-libusb \
-		--with-dnssd=no \
+		--with-dnssd=yes \
 		--disable-systemd \
 		--disable-acl \
 		--disable-pam \

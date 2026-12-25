@@ -115,8 +115,50 @@ void zte_oam_reset_state(struct zte_pond_ctx *ctx)
 	ctx->oam_churning_last_req_idx = 0xffU;
 	ctx->oam_churning_key_idx = 0;
 	memset(ctx->oam_churning_key, 0, sizeof(ctx->oam_churning_key));
+	ctx->oam_disc_done_ms = 0;
+	ctx->oam_remote_stable_ms = 0;
+	ctx->oam_last_rx_ms = 0;
 	ctx->next_oam_keepalive_ms = 0;
+	ctx->vlan_rule_count = 0;
+	ctx->unicast_vid_cnt = 0;
+	ctx->mcast_vid_cnt = 0;
 }
+
+#ifdef __linux__
+static bool netdev_is_iff_up(const char *ifname)
+{
+	char path[96], buf[32];
+	unsigned long flags;
+	char *endp = NULL;
+	ssize_t n;
+	int fd;
+
+	if (!ifname || !ifname[0])
+		return false;
+	if ((size_t)snprintf(path, sizeof(path), "/sys/class/net/%s/flags",
+			     ifname) >= sizeof(path))
+		return false;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	n = read(fd, buf, sizeof(buf) - 1U);
+	close(fd);
+	if (n <= 0)
+		return false;
+	buf[n] = '\0';
+	flags = strtoul(buf, &endp, 0);
+	if (endp == buf)
+		return false;
+	return (flags & (unsigned long)IFF_UP) != 0UL;
+}
+
+static bool mac_is_valid_unicast(const uint8_t mac[6])
+{
+	if ((mac[0] & 0x01U) != 0U)
+		return false;
+	return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0U;
+}
+#endif
 
 int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 {
@@ -124,20 +166,56 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 	struct ifreq ifr;
 	struct sockaddr_ll sll;
 	struct packet_mreq mreq;
-	int fd, fl;
+	socklen_t slen;
+	int fd, fl, so_err = 0;
+	int sock_type = SOCK_RAW;
 
-	if (!ctx)
+	if (!ctx || !ctx->cfg.netdev[0])
 		return -EINVAL;
 	if (ctx->oam_fd >= 0)
 		return 0;
 
-	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_SLOW));
+	/*
+	 * Fast sysfs pre-check avoids allocating an AF_PACKET socket (and any
+	 * sklist_lock / RCU teardown work) while the PON netdev is DOWN or
+	 * not yet registered.
+	 */
+	if (!netdev_is_iff_up(ctx->cfg.netdev))
+		return -ENETDOWN;
+
+#ifdef SOCK_NONBLOCK
+	sock_type |= SOCK_NONBLOCK;
+#endif
+#ifdef SOCK_CLOEXEC
+	sock_type |= SOCK_CLOEXEC;
+#endif
+	/*
+	 * Pass protocol=0 on socket() and bind ETH_P_SLOW atomically in bind():
+	 * passing htons(ETH_P_SLOW) to socket() would register an all-netdev
+	 * wildcard hook first (capturing 0x8809 frames from LAN ports and
+	 * forcing __unregister_prot_hook -> synchronize_net() on bind/close).
+	 */
+	fd = socket(AF_PACKET, sock_type, 0);
 	if (fd < 0)
 		return -errno;
 
 	fl = fcntl(fd, F_GETFL, 0);
-	if (fl >= 0)
-		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	if (fl >= 0 && !(fl & O_NONBLOCK))
+		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctx->cfg.netdev);
+	if (ioctl(fd, SIOCGIFFLAGS, &ifr) < 0) {
+		int err = -errno;
+
+		close(fd);
+		return err;
+	}
+	if (!(ifr.ifr_flags & IFF_UP)) {
+		close(fd);
+		return -ENETDOWN;
+	}
 
 	memset(&ifr, 0, sizeof(ifr));
 	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctx->cfg.netdev);
@@ -149,8 +227,15 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 	}
 	ctx->oam_ifindex = ifr.ifr_ifindex;
 
-	if (!ctx->cfg.pon_mac_set && ioctl(fd, SIOCGIFHWADDR, &ifr) == 0)
-		memcpy(ctx->local_mac, ifr.ifr_hwaddr.sa_data, 6);
+	memset(&ifr, 0, sizeof(ifr));
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ctx->cfg.netdev);
+	if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) {
+		uint8_t hw_mac[6];
+
+		memcpy(hw_mac, ifr.ifr_hwaddr.sa_data, 6U);
+		if (mac_is_valid_unicast(hw_mac))
+			memcpy(ctx->local_mac, hw_mac, 6U);
+	}
 
 	memset(&sll, 0, sizeof(sll));
 	sll.sll_family = AF_PACKET;
@@ -161,6 +246,18 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 
 		close(fd);
 		return err;
+	}
+
+	/*
+	 * Guard the narrow SMP window where the interface transitions DOWN
+	 * between SIOCGIFFLAGS and packet_do_bind(), which returns 0 from
+	 * bind() while latching sk->sk_err = ENETDOWN.
+	 */
+	slen = (socklen_t)sizeof(so_err);
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 &&
+	    so_err != 0) {
+		close(fd);
+		return -so_err;
 	}
 
 	memset(&mreq, 0, sizeof(mreq));
@@ -180,10 +277,13 @@ int zte_oam_open_socket(struct zte_pond_ctx *ctx)
 
 void zte_oam_close_socket(struct zte_pond_ctx *ctx)
 {
-	if (ctx && ctx->oam_fd >= 0) {
+	if (!ctx)
+		return;
+	if (ctx->oam_fd >= 0) {
 		close(ctx->oam_fd);
 		ctx->oam_fd = -1;
 	}
+	ctx->oam_ifindex = 0;
 }
 
 static int oam_send_frame(struct zte_pond_ctx *ctx, uint16_t flags,
@@ -223,21 +323,33 @@ static int oam_send_frame(struct zte_pond_ctx *ctx, uint16_t flags,
 	}
 
 #ifdef __linux__
-	if (ctx->oam_fd >= 0) {
+	if (ctx->oam_fd >= 0 && ctx->oam_ifindex > 0) {
 		struct sockaddr_ll sll;
 		ssize_t n;
 
 		memset(&sll, 0, sizeof(sll));
 		sll.sll_family = AF_PACKET;
+		sll.sll_protocol = htons(ETH_P_SLOW);
 		sll.sll_ifindex = ctx->oam_ifindex;
 		sll.sll_halen = 6;
 		memcpy(sll.sll_addr, g_slow_proto_mac, 6);
 
-		n = sendto(ctx->oam_fd, frame, len, 0,
+		n = sendto(ctx->oam_fd, frame, len, MSG_DONTWAIT,
 			   (struct sockaddr *)&sll, sizeof(sll));
-		if (n > 0)
+		if (n > 0) {
 			ctx->tx_messages++;
-		return n < 0 ? -errno : 0;
+			return 0;
+		}
+		if (n < 0) {
+			int err = errno;
+
+			if (err == ENETDOWN || err == ENXIO || err == ENODEV) {
+				zte_oam_close_socket(ctx);
+				ctx->next_oam_open_ms = zte_mono_ms() + 1000ULL;
+			}
+			return -err;
+		}
+		return 0;
 	}
 #endif
 	return -ENETDOWN;
@@ -348,6 +460,39 @@ static void oam_add_flow(struct zte_pond_ctx *ctx, uint16_t u_vid,
 	ctx->vlan_rule_count++;
 }
 
+static bool epon_auth_is_mac_only(const struct zte_pond_ctx *ctx)
+{
+	return ctx && strcmp(ctx->cfg.epon_auth_mode, "mac") == 0;
+}
+
+static bool epon_auth_skip_loid(const struct zte_pond_ctx *ctx)
+{
+	if (!ctx)
+		return false;
+	if (strcmp(ctx->cfg.epon_auth_mode, "mac") == 0)
+		return true;
+	if (strcmp(ctx->cfg.epon_auth_mode, "loid") == 0)
+		return false;
+	/* "auto": decline LOID request when no LOID is configured (MAC-only line) */
+	return ctx->cfg.loid[0] == '\0';
+}
+
+static void epon_maybe_mark_service_ready(struct zte_pond_ctx *ctx,
+					  const char *reason)
+{
+	if (!ctx || ctx->service_ready || !ctx->oam_discovery_complete ||
+	    ctx->auth_status == 0 ||
+	    (ctx->auth_status >= 2 && !epon_auth_is_mac_only(ctx)))
+		return;
+	ctx->service_ready = true;
+	ctx->datapath_dirty = true;
+	ctx->datapath_due_ms = zte_mono_ms();
+	snprintf(ctx->backend_state, sizeof(ctx->backend_state), "ready");
+	zte_pond_log_event_prio(ctx, LOG_NOTICE, "oam",
+				"EPON service ready (%s)",
+				reason ? reason : "oam");
+}
+
 static void handle_ctc_churning(struct zte_pond_ctx *ctx,
 				const uint8_t *p, size_t len)
 {
@@ -407,6 +552,7 @@ static void handle_ctc_churning(struct zte_pond_ctx *ctx,
 			   "CTC Triple Churning key_idx=%u (%uB, total=%u)",
 			   (unsigned int)out_idx, (unsigned int)key_len,
 			   (unsigned int)ctx->oam_churning_cnt);
+	epon_maybe_mark_service_ready(ctx, "ctc_churning");
 }
 
 static void handle_ctc_auth(struct zte_pond_ctx *ctx,
@@ -427,16 +573,35 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 		memcpy(&resp[0], p, 3U);
 		resp[3] = 0x05U; /* CTC ONU Authentication */
 		if (req_type == 0x01U) {
-			resp[4] = 0x02U; /* Auth Response */
-			oam_put_be16(&resp[5], 37U);
-			resp[7] = 0x01U; /* LOID + Password */
-			pad_fixed_ascii(&resp[8], 24U, ctx->cfg.loid);
-			pad_fixed_ascii(&resp[32], 12U, ctx->cfg.loid_passwd);
-			(void)oam_send_frame(ctx, 0x0050U, 0xfeU, resp, 44U);
-			zte_secure_zero(resp, sizeof(resp));
-			zte_pond_log_event(ctx, "oam",
-					   "CTC LOID auth response sent (loid=%s)",
-					   ctx->cfg.loid[0] ? ctx->cfg.loid : "-");
+			if (epon_auth_skip_loid(ctx)) {
+				/*
+				 * MAC-only line (explicit epon_auth_mode=mac or
+				 * auto with empty LOID): decline CTC LOID auth
+				 * with NAK (Desired_Auth_Type=0x00) instead of
+				 * sending 36 zero bytes that provoke loid_not_found.
+				 */
+				resp[4] = 0x02U; /* Auth Response */
+				oam_put_be16(&resp[5], 2U);
+				resp[7] = 0x02U; /* Auth_Type: NAK */
+				resp[8] = 0x00U; /* Desired_Auth_Type: none/MAC */
+				(void)oam_send_frame(ctx, 0x0050U, 0xfeU, resp, 9U);
+				zte_pond_log_event_prio(
+					ctx, LOG_NOTICE, "oam",
+					"CTC LOID auth declined (%s): sent NAK desire=0x00 for MAC auth",
+					epon_auth_is_mac_only(ctx) ?
+					"epon_auth_mode=mac" : "empty LOID in auto mode");
+			} else {
+				resp[4] = 0x02U; /* Auth Response */
+				oam_put_be16(&resp[5], 37U);
+				resp[7] = 0x01U; /* LOID + Password */
+				pad_fixed_ascii(&resp[8], 24U, ctx->cfg.loid);
+				pad_fixed_ascii(&resp[32], 12U, ctx->cfg.loid_passwd);
+				(void)oam_send_frame(ctx, 0x0050U, 0xfeU, resp, 44U);
+				zte_secure_zero(resp, sizeof(resp));
+				zte_pond_log_event(ctx, "oam",
+						   "CTC LOID auth response sent (loid=%s)",
+						   ctx->cfg.loid[0] ? ctx->cfg.loid : "-");
+			}
 		} else {
 			/*
 			 * Reject unsupported auth type via CTC 2.1/3.0 Auth
@@ -501,6 +666,19 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 		else
 			ctx->auth_status = 4;
 		ctx->auth_status_dirty = true;
+		if (epon_auth_is_mac_only(ctx)) {
+			/*
+			 * Explicit MAC-only mode: do not self-silence for 60s
+			 * on a non-fatal OLT LOID probe failure; allow MAC-auth
+			 * datapath progression unless the OLT sends MPCP DEREG.
+			 */
+			zte_pond_log_event_prio(
+				ctx, LOG_WARNING, "oam",
+				"CTC LOID auth failure ignored in MAC-only mode (reason=%u: %s), keeping link active",
+				(unsigned int)fail,
+				zte_auth_meaning_str(ctx->auth_status));
+			return;
+		}
 		ctx->service_ready = false;
 		snprintf(ctx->backend_state, sizeof(ctx->backend_state),
 			 "auth_failed");
@@ -518,7 +696,7 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 		}
 #endif
 		zte_pond_log_event_prio(ctx, LOG_WARNING, "oam",
-					"CTC LOID auth FAILURE (reason=%u: %s), silencing 60s",
+					"CTC LOID auth FAILURE (reason=%u: %s), silencing 60s (auto EMAC soft-reset after expiry)",
 					(unsigned int)fail,
 					zte_auth_meaning_str(ctx->auth_status));
 	}
@@ -526,8 +704,7 @@ static void handle_ctc_auth(struct zte_pond_ctx *ctx,
 
 static bool oam_is_obj_context(uint8_t branch)
 {
-	return branch == 0x36U || branch == 0x37U ||
-	       branch == 0xc9U || branch == 0x09U;
+	return branch == 0x36U || branch == 0x37U;
 }
 
 static void handle_ctc_get(struct zte_pond_ctx *ctx,
@@ -783,6 +960,8 @@ static void handle_ctc_set(struct zte_pond_ctx *ctx,
 					p_off += 4U;
 				}
 			}
+			if (!ctx->cfg.loid[0] || ctx->auth_status == -1)
+				epon_maybe_mark_service_ready(ctx, "ctc_vlan");
 			ctx->datapath_dirty = true;
 			ctx->datapath_due_ms = zte_mono_ms() + 100ULL;
 		}
@@ -838,6 +1017,7 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 
 	ctx->rx_messages++;
 	memcpy(ctx->oam_olt_mac, &buf[6], 6);
+	ctx->oam_last_rx_ms = zte_mono_ms();
 	rx_flags = oam_be16(&buf[15]);
 	code = buf[17];
 
@@ -855,7 +1035,8 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 				break;
 			if (t == 0x01U && l >= 16U)
 				peer_local = p;
-			else if (t == 0xfeU && l >= 7U) {
+			else if (t == 0xfeU && l >= 7U &&
+				 memcmp(p + 2, ctx->cfg.ctc_oui, 3) == 0) {
 				peer_ext = p;
 				peer_ext_len = l;
 			}
@@ -887,19 +1068,29 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 		 */
 		if (!(rx_flags & 0x0010U)) {
 			uint16_t remote_bits = (rx_flags & 0x0008U) ? 0x0020U : 0U;
-			uint16_t local_bits = (rx_flags & 0x0020U) ? 0x0010U : 0x0008U;
+			uint16_t local_bits = (rx_flags & 0x0060U) ? 0x0010U : 0x0008U;
 			uint16_t tx_flags = local_bits | remote_bits;
 
-			if (ctx->oam_remote_stable || ctx->oam_discovery_complete) {
+			if (ctx->oam_remote_stable || ctx->oam_discovery_complete ||
+			    ctx->service_ready) {
 				ctx->oam_remote_stable = false;
 				ctx->oam_discovery_complete = false;
 				ctx->oam_ctc_supported = false;
 				ctx->oam_ctc_version = 0;
 				ctx->channel_available = false;
+				ctx->service_ready = false;
+				ctx->flow_count = 0;
+				ctx->vlan_rule_count = 0;
+				ctx->unicast_vid_cnt = 0;
+				ctx->mcast_vid_cnt = 0;
 				ctx->oam_churning_valid = false;
 				ctx->oam_churning_last_req_idx = 0xffU;
 				ctx->auth_status = -1;
 				ctx->auth_status_dirty = false;
+				ctx->oam_disc_done_ms = 0;
+				ctx->oam_remote_stable_ms = 0;
+				ctx->datapath_dirty = true;
+				ctx->datapath_due_ms = zte_mono_ms();
 				snprintf(ctx->backend_state,
 					 sizeof(ctx->backend_state),
 					 "oam_discovery");
@@ -915,6 +1106,23 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 					 sizeof(ctx->backend_state),
 					 "oam_discovery");
 			}
+#ifdef __linux__
+			/*
+			 * Re-snapshot MPCP reg_ack/dereg baseline immediately so a
+			 * delayed kernel POLLPRI from a fast re-registration cannot
+			 * race ahead and wipe out this newly started OAM session.
+			 */
+			if (ctx->pon_fd >= 0) {
+				struct zte_pon_epon_info ei;
+
+				memset(&ei, 0, sizeof(ei));
+				if (ioctl(ctx->pon_fd, ZTE_PON_IOC_GET_EPON_INFO, &ei) == 0) {
+					ctx->last_epon_reg_ack = ei.mpcp_tx_reg_ack;
+					ctx->last_epon_dereg_cnt = ei.mpcp_dereg_cnt;
+					ctx->last_epon_cnt_valid = true;
+				}
+			}
+#endif
 			ctx->oam_local_rev++;
 			oam_send_info_pdu(ctx, tx_flags, peer_local, 0, 0);
 			ctx->next_oam_keepalive_ms = zte_mono_ms() + 1000ULL;
@@ -924,6 +1132,7 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 		/* Step 3-4: OLT Local Stable -> IEEE 802.3ah stable */
 		if (!ctx->oam_remote_stable) {
 			ctx->oam_remote_stable = true;
+			ctx->oam_remote_stable_ms = zte_mono_ms();
 			ctx->channel_available = true;
 			ctx->oam_local_rev++;
 		}
@@ -946,6 +1155,7 @@ void zte_oam_process_frame(struct zte_pond_ctx *ctx, const uint8_t *buf, size_t 
 				ctx->oam_ctc_version = ext_ver;
 				ctx->oam_discovery_complete = true;
 				if (first) {
+					ctx->oam_disc_done_ms = zte_mono_ms();
 					ctx->oam_local_rev++;
 					if (ctx->auth_status == 1)
 						snprintf(ctx->backend_state,
@@ -1013,15 +1223,94 @@ int zte_oam_handle_rx(struct zte_pond_ctx *ctx)
 
 void zte_oam_periodic(struct zte_pond_ctx *ctx, uint64_t now_ms)
 {
-	/*
-	 * OEM oamkernel.ko operates in IEEE 802.3ah Passive mode (Config 0x14):
-	 * reply 1:1 immediately on each OLT Info OAMPDU rather than spamming
-	 * unsolicited discovery frames. Only send a safety keepalive if discovery
-	 * already completed and the OLT has been quiet for > 2 seconds.
-	 */
-	if (!ctx || !ctx->channel_available || !ctx->oam_discovery_complete)
+	if (!ctx)
 		return;
-	if (ctx->next_oam_keepalive_ms && now_ms >= ctx->next_oam_keepalive_ms + 1500ULL) {
+
+	/* IEEE 802.3ah Clause 57.3.2.1 lost_link_timer (5 seconds silence) */
+	if (ctx->oam_remote_seen && ctx->oam_last_rx_ms &&
+	    now_ms >= ctx->oam_last_rx_ms + 5000ULL) {
+		ctx->channel_available = false;
+		ctx->service_ready = false;
+		ctx->flow_count = 0;
+		ctx->auth_status = -1;
+		ctx->auth_status_dirty = false;
+		zte_oam_reset_state(ctx);
+		ctx->datapath_dirty = true;
+		ctx->datapath_due_ms = now_ms;
+		snprintf(ctx->backend_state, sizeof(ctx->backend_state),
+			 "oam_discovery");
+		zte_pond_log_event_prio(ctx, LOG_WARNING, "oam",
+					"IEEE 802.3ah OAM lost_link_timer expired (5s silence), resetting OAM");
+		return;
+	}
+
+	/*
+	 * Zombie-O5 guard: if MPCP reports O5 for >= 15s without receiving a
+	 * single OLT OAM frame (e.g. stale LLID after OLT eviction), trigger a
+	 * rate-limited lossless EMAC soft-reset re-registration automatically.
+	 */
+	if (ctx->last_onu_state >= 5U && !ctx->oam_remote_seen &&
+	    !ctx->service_ready && ctx->epon_o5_since_ms &&
+	    now_ms >= ctx->epon_o5_since_ms + 15000ULL &&
+	    now_ms >= ctx->next_epon_rereg_ms) {
+#ifdef __linux__
+		if (ctx->pon_fd >= 0) {
+			struct zte_pon_config rcfg;
+
+			memset(&rcfg, 0, sizeof(rcfg));
+			rcfg.flags = ZTE_PON_CFG_F_REREGISTER;
+			if (ioctl(ctx->pon_fd, ZTE_PON_IOC_SET_CONFIG, &rcfg) == 0) {
+				ctx->epon_o5_since_ms = now_ms;
+				ctx->next_epon_rereg_ms = now_ms + 30000ULL;
+				zte_pond_log_event_prio(
+					ctx, LOG_WARNING, "oam",
+					"EPON O5 with 0 OLT OAM frames for 15s (stale LLID), triggered EMAC soft-reset re-registration");
+				return;
+			}
+		}
+#endif
+		ctx->next_epon_rereg_ms = now_ms + 30000ULL;
+	}
+
+	if (!ctx->channel_available)
+		return;
+
+	/*
+	 * Pure IEEE 802.3ah OLT under default "ctc" profile: if OLT stayed in
+	 * 0x0050 steady state for >= 3s without offering CTC 0xfe TLV, complete
+	 * discovery and bring service ready instead of stalling indefinitely.
+	 */
+	if (ctx->oam_remote_stable && !ctx->oam_discovery_complete &&
+	    !ctx->oam_ctc_supported && ctx->oam_remote_stable_ms &&
+	    now_ms >= ctx->oam_remote_stable_ms + 3000ULL) {
+		ctx->oam_discovery_complete = true;
+		ctx->oam_disc_done_ms = now_ms;
+		epon_maybe_mark_service_ready(ctx, "ieee_fallback");
+	}
+
+	if (!ctx->oam_discovery_complete)
+		return;
+
+	/*
+	 * MAC-auth / no-0x05 OLT fallback: allow 2s in explicit MAC-only mode,
+	 * 3s when LOID is unset, or 5s when LOID is configured for CTC 0x05
+	 * Auth Request to arrive before marking service ready.
+	 */
+	if (!ctx->service_ready &&
+	    (ctx->auth_status == -1 || epon_auth_is_mac_only(ctx)) &&
+	    ctx->oam_disc_done_ms) {
+		uint64_t wait_ms = epon_auth_is_mac_only(ctx) ? 2000ULL :
+				   (ctx->cfg.loid[0] ? 5000ULL : 3000ULL);
+
+		if (now_ms >= ctx->oam_disc_done_ms + wait_ms)
+			epon_maybe_mark_service_ready(
+				ctx,
+				epon_auth_is_mac_only(ctx) ? "mac_auth_mode" :
+				(ctx->cfg.loid[0] ? "mac_auth_fallback" : "mac_auth"));
+	}
+
+	/* True 1-second IEEE 802.3ah safety keepalive when OLT is quiet */
+	if (ctx->next_oam_keepalive_ms && now_ms >= ctx->next_oam_keepalive_ms) {
 		oam_send_info_pdu(ctx, 0x0050U,
 				  ctx->oam_peer_local_valid ? ctx->oam_peer_local : NULL,
 				  0, 0);

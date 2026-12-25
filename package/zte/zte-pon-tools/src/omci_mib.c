@@ -126,7 +126,7 @@ static const struct me_spec g_me_specs[] = {
 	  { A_RW_REQ(1,2,0), A_RW_REQ(2,1,2), A_RW_REQ(3,1,3), A_RW_REQ(4,2,4),
 	    A_RW_REQ(5,2,6), A_RW_REQ(6,2,8), A_RW_REQ(7,1,10), A_RW_REQ(8,1,11),
 	    A_RW_REQ(9,1,12), A_RO(10,6), A_RW_DEF2(11,0xff,0xff),
-	    A_RW_DEF2(12,0xff,0xff), A_RW_OPT(13,1,13), A_END } },
+	    A_RW_DEF2(12,0xff,0xff), A_RW_OPT(13,1,13), A_RW_DEF1(14,0), A_END } },
 	{ 48, ORIGIN_ONU, ACTS_GET,
 	  { A_RO_RT(1,24), A_RO_DEF1(2,4), A_END } },
 	{ 49, ORIGIN_ONU, ACTS_ONU_RW | ACT_BIT(OMCI_ACT_GET_NEXT) | ACT_BIT(OMCI_ACT_SET_TABLE),
@@ -794,8 +794,12 @@ static bool anig_read_and_encode_ddm(struct zte_pond_ctx *ctx,
 		temp_256 = (int16_t)get_be16(&a2[0]);
 		vcc_20mv = clamp_i16((long)((vcc_raw + 100U) / 200U));
 		bias_2ua = bias_raw;
-		tx_dbm = (tx_mw > 0.0001) ? (10.0 * log10(tx_mw)) : -40.0;
-		rx_dbm = (rx_mw > 0.0001) ? (10.0 * log10(rx_mw)) : -40.0;
+		tx_dbm = (tx_mw > 0.0001)
+			? (10.0 * log10(tx_mw) + ctx->cfg.ddm_tx_offset_db)
+			: -40.0;
+		rx_dbm = (rx_mw > 0.0001)
+			? (10.0 * log10(rx_mw) + ctx->cfg.ddm_rx_offset_db)
+			: -40.0;
 	}
 
 	rx_002dbm = clamp_i16(lround(rx_dbm * 500.0));
