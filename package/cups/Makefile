@@ -6,7 +6,7 @@ PKG_RELEASE:=2
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION)-source.tar.gz
 PKG_SOURCE_URL:=https://github.com/OpenPrinting/cups/releases/download/v$(PKG_VERSION)/
-PKG_HASH:=43d14c243f9a4f1df58297d97f53cdef1a01175e31ddc5edcf1bb7ebbfbd2a25
+PKG_HASH:=ab4d9cd7f3e58060091d2b24972223d6401675f11c49b65abf4f6ef31dea22ff
 
 PKG_BUILD_DEPENDS:=LIBCUPS_OPENSSL:openssl LIBCUPS_GNUTLS:gnutls
 
@@ -124,11 +124,11 @@ define Build/Configure
 		--enable-default-shared \
 		--enable-shared \
 		--enable-libusb \
-		--with-dnssd=yes \
+		--with-dnssd=avahi \
 		--disable-systemd \
 		--disable-acl \
 		--disable-pam \
-		--with-tls=no \
+		--with-tls=$(if $(CONFIG_LIBCUPS_OPENSSL),openssl,gnutls) \
 		--disable-gssapi \
 		UNAME="Linux" \
 		LIBS="$(TARGET_LDFLAGS) -lz -lpng -ljpeg" \

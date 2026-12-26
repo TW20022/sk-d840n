@@ -14,13 +14,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/zram-swap
   SECTION:=utils
   CATEGORY:=Base system
-  DEPENDS:= \
-	+@BUSYBOX_CONFIG_FEATURE_SWAPON_DISCARD \
-	+@BUSYBOX_CONFIG_FEATURE_SWAPON_PRI \
-	+@BUSYBOX_CONFIG_MKSWAP \
-	+@BUSYBOX_CONFIG_SWAPOFF \
-	+@BUSYBOX_CONFIG_SWAPON \
-	+kmod-zram
+  DEPENDS:=+busybox
   TITLE:=ZRAM swap scripts
   PKGARCH:=all
 endef
