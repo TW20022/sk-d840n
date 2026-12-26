@@ -699,60 +699,38 @@ zte_skd840n_is_jffs2_layout() {
 }
 
 zte_skd840n_jffs2_check_image() {
-	local img="$1" tmp dir magic rsz psz ok=1
+	local img="$1" magic
 
-	tmp="$(mktemp -d /tmp/skd840n-chk.XXXXXX)" || return 1
-	tar -xf "$img" -C "$tmp" 2>/dev/null || {
-		v "cannot extract sysupgrade tar"
-		rm -rf "$tmp"
+	# verify member magics by streaming them out of the tar (no RAM extraction)
+	magic="$(tar -xf "$img" -O sysupgrade-zx279133/root 2>/dev/null | od -An -tx1 -N2 | tr -d ' \n')"
+	[ "$magic" = "8519" ] || {
+		v "root is not a jffs2 image (magic $magic)"
 		return 1
 	}
-	dir="$(ls -d "$tmp"/sysupgrade-* 2>/dev/null | head -n1)"
-	[ -n "$dir" ] || {
-		v "no sysupgrade-* directory in tar"
-		rm -rf "$tmp"
+	magic="$(tar -xf "$img" -O sysupgrade-zx279133/kernel 2>/dev/null | od -An -tx1 -N4 | tr -d ' \n')"
+	[ "$magic" = "27051956" ] || {
+		v "kernel is not a uImage (magic $magic)"
+		return 1
+	}
+	magic="$(tar -xf "$img" -O sysupgrade-zx279133/dtb 2>/dev/null | od -An -tx1 -N4 | tr -d ' \n')"
+	[ "$magic" = "d00dfeed" ] || {
+		v "dtb is not a FDT blob (magic $magic)"
 		return 1
 	}
 
-	[ -s "$dir/root" ] || { v "missing $dir/root"; ok=0; }
-	[ -s "$dir/kernel" ] || { v "missing $dir/kernel"; ok=0; }
-	[ -s "$dir/dtb" ] || { v "missing $dir/dtb"; ok=0; }
-
-	if [ -s "$dir/root" ]; then
-		magic="$(od -An -tx1 -N2 "$dir/root" 2>/dev/null | tr -d ' \n')"
-		[ "$magic" = "8519" ] || {
-			v "root is not a jffs2 image (magic $magic)"
-			ok=0
-		}
-	fi
-	if [ -s "$dir/kernel" ]; then
-		magic="$(od -An -tx1 -N4 "$dir/kernel" 2>/dev/null | tr -d ' \n')"
-		[ "$magic" = "27051956" ] || {
-			v "kernel is not a uImage (magic $magic)"
-			ok=0
-		}
-	fi
-	if [ -s "$dir/dtb" ]; then
-		magic="$(od -An -tx1 -N4 "$dir/dtb" 2>/dev/null | tr -d ' \n')"
-		[ "$magic" = "d00dfeed" ] || {
-			v "dtb is not a FDT blob (magic $magic)"
-			ok=0
-		}
-	fi
-
-	rsz="$(stat -c %s "$dir/root" 2>/dev/null)"
+	# rootfs must fit the root partition
+	local rsz psz
+	rsz="$(tar -xf "$img" -O sysupgrade-zx279133/root 2>/dev/null | wc -c)"
 	psz="$(cat "/sys/class/mtd/mtd$(find_mtd_index root)/size" 2>/dev/null)"
 	if [ -n "$rsz" ] && [ -n "$psz" ] && [ "$rsz" -gt "$psz" ]; then
 		v "rootfs image ($rsz) exceeds root partition ($psz)"
-		ok=0
+		return 1
 	fi
-
-	rm -rf "$tmp"
-	[ $ok -eq 1 ]
+	return 0
 }
 
 zte_skd840n_jffs2_do_upgrade() {
-	local img="$1" tmp dir ridx didx kidx
+	local img="$1" tmp ridx didx kidx
 
 	[ "$SAVE_CONFIG" -eq 1 ] &&
 		v "jffs2 layout: configuration is NOT preserved; first boot re-applies defaults (use sysupgrade -n to avoid the backup attempt)"
@@ -768,51 +746,49 @@ zte_skd840n_jffs2_do_upgrade() {
 	tmp="/tmp/skd840n-upg"
 	rm -rf "$tmp"
 	mkdir -p "$tmp" || return 1
-	v "extracting sysupgrade tar to RAM ($tmp)"
-	tar -xf "$img" -C "$tmp" || {
-		v "cannot extract sysupgrade tar"
-		return 1
-	}
-	dir="$(ls -d "$tmp"/sysupgrade-* 2>/dev/null | head -n1)"
-	[ -n "$dir" ] || {
-		v "no sysupgrade-* directory in tar"
-		return 1
-	}
 
-	# Order: root -> dtb -> kernel.  kernel is written last so that a reboot
-	# always lands in the new kernel; root is written first because the jffs2
-	# image is the largest and the whole partition must be erased once.
+	# rootfs: stream member straight into the flash (no RAM copy)
 	v "erasing root (mtd$ridx)"
 	flash_erase "/dev/mtd$ridx" 0 0 || {
 		v "root erase failed; firmware unchanged"
 		return 1
 	}
 	v "writing rootfs.jffs2"
-	nandwrite -p "/dev/mtd$ridx" "$dir/root" || {
+	tar -xf "$img" -O sysupgrade-zx279133/root 2>/dev/null | nandwrite -p "/dev/mtd$ridx" - || {
 		v "root write failed"
 		return 1
 	}
 	sync
 
+	# dtb: tiny member, buffer in tmp then write
 	v "erasing dtb (mtd$didx)"
 	flash_erase "/dev/mtd$didx" 0 0 || {
 		v "dtb erase failed"
 		return 1
 	}
 	v "writing dtb"
-	nandwrite -p "/dev/mtd$didx" "$dir/dtb" || {
+	tar -xf "$img" -O sysupgrade-zx279133/dtb 2>/dev/null > "$tmp/dtb" || {
+		v "dtb extract failed"
+		return 1
+	}
+	nandwrite -p "/dev/mtd$didx" "$tmp/dtb" || {
 		v "dtb write failed"
 		return 1
 	}
 	sync
 
+	# kernel: stream member into tmp then write
 	v "erasing kernel (mtd$kidx)"
 	flash_erase "/dev/mtd$kidx" 0 0 || {
 		v "kernel erase failed"
 		return 1
 	}
 	v "writing kernel uImage"
-	nandwrite -p "/dev/mtd$kidx" "$dir/kernel" || {
+	tar -xf "$img" -O sysupgrade-zx279133/kernel 2>/dev/null > "$tmp/kernel" || {
+		v "kernel extract failed"
+		return 1
+	}
+	nandwrite -p "/dev/mtd$kidx" "$tmp/kernel" || {
 		v "kernel write failed"
 		return 1
 	}
@@ -822,7 +798,6 @@ zte_skd840n_jffs2_do_upgrade() {
 	v "SK-D840N jffs2 layout flashed: root/dtb/kernel"
 	return 0
 }
-
 
 platform_check_image() {
 	case "$(zte_board_name)" in
