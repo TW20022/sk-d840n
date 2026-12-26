@@ -30,6 +30,8 @@ define Kernel/Prepare
 	$(INSTALL_DIR) $(LINUX_DIR)/firmware/zte/zx279133
 	$(CP) $(SR1010_FIRMWARE_DIR)/zx279133-npu.bin \
 		$(LINUX_DIR)/firmware/zte/zx279133/mcode_intel.bin
+	$(CP) $(TOPDIR)/files/firmware/regulatory.db \
+		$(TOPDIR)/files/firmware/regulatory.db.p7s $(LINUX_DIR)/firmware/
 endef
 
 $(eval $(call BuildTarget))
